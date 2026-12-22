@@ -43,14 +43,14 @@ jobs:
           FULL: ${{ inputs.full && '--full' || '' }}
         run: python scraper.py --start-page "$START_PAGE" --end-page "$END_PAGE" $FULL
 
-      - name: Commit results
+      - name: Commit videos.json
         if: always()
         run: |
           [ -f videos.json ] || exit 0
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add videos.json videos.txt
+          git add videos.json
           git diff --cached --quiet && exit 0
-          git commit -m "Update video list"
+          git commit -m "Update videos.json"
           git pull --rebase
           git push
