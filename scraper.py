@@ -107,6 +107,7 @@ def page_url(page: int) -> str:
 
 NO_LABEL = "video no of this page {} /total video no of total videos"
 NO_PREFIX = "video no of this page "
+SITE_LABEL = "total video no of entire site"
 
 
 def entry(video: dict) -> list:
@@ -138,10 +139,11 @@ def load() -> dict:
                            for k, v in pairs if k.startswith(NO_PREFIX)])
     records = {}
     for page, pairs in pages:
-        for i in range(0, len(pairs), 4):
-            on_page = int(pairs[i][1].split("/")[0])
-            fields = pairs[i + 1:i + 4]
-            records[fields[0][1]] = ((page - 1) * per_page + on_page, fields)
+        for i, (label, value) in enumerate(pairs):
+            if label.startswith(NO_PREFIX):
+                on_page = int(value.split("/")[0])
+                fields = [p for p in pairs[i + 1:i + 5] if p[0] != SITE_LABEL][:3]
+                records[fields[0][1]] = ((page - 1) * per_page + on_page, fields)
     return records
 
 
@@ -156,14 +158,15 @@ def save(new: dict, old: dict, shift: int, total: int, per_page: int) -> None:
     pages: dict = {}
     for no, fields in sorted(merged.values(), key=lambda r: r[0]):
         page, on_page = divmod(no - 1, per_page)
-        pages.setdefault(page + 1, []).append((on_page + 1, fields))
+        pages.setdefault(page + 1, []).append((on_page + 1, no, fields))
 
     blocks = []
     for page in sorted(pages):
         count = min(per_page, total - (page - 1) * per_page)
         videos = []
-        for on_page, fields in pages[page]:
-            pairs = [(NO_LABEL.format(on_page), f"{on_page}/{count}"), *fields]
+        for on_page, no, fields in pages[page]:
+            pairs = [(NO_LABEL.format(on_page), f"{on_page}/{count}"),
+                     (SITE_LABEL, f"{no}/{total}"), *fields]
             videos.append(",\n".join(line(k, v) for k, v in pairs))
         head = line(f"page no {page}", page_url(page))
         blocks.append("{\n" + head + ",\n\n" + ",\n\n".join(videos) + "\n}")
