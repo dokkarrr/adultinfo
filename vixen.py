@@ -108,6 +108,7 @@ PROXIES = load_proxies(os.environ.get("PROXIES") or DEFAULT_PROXIES)
 if cffi_requests is None and any(p.startswith("socks") for p in PROXIES):
     raise SystemExit("SOCKS proxies need curl_cffi: pip install curl_cffi")
 _PROXY_COUNTER = itertools.count()
+DIRECT_PREFIXES = ("https://www.vixen.com/",)  # fetched from the runner's own IP
 
 
 def format_date(iso_str: str) -> str:
@@ -282,8 +283,8 @@ def _get_once(url: str, referer: str, timeout: int, proxy: str | None) -> tuple[
 
 
 def http_get_text(url: str, referer: str, timeout: int = 20) -> tuple[int, str, str]:
-    """Fetch through the proxies in turn. Never falls back to a direct connection."""
-    if not PROXIES:
+    """vixen.com goes direct; other sites use the proxies, with no direct fallback."""
+    if not PROXIES or url.startswith(DIRECT_PREFIXES):
         return _get_once(url, referer, timeout, None)
 
     start = next(_PROXY_COUNTER)
