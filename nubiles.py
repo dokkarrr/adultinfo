@@ -139,10 +139,13 @@ def scene_to_entry(scene: dict, base_url: str) -> list[tuple[str, str]]:
     if not scene_url:
         slug_part = (scene.get("slug") or scene.get("id") or "").strip()
         scene_url = f"{base_url}/video/watch/{slug_part}" if slug_part else base_url
+    bg = scene.get("background") if isinstance(scene.get("background"), dict) else {}
     poster = (
-        scene.get("image")
+        bg.get("large")
+        or bg.get("medium")
+        or bg.get("full")
         or scene.get("poster")
-        or ((scene.get("background") or {}).get("large") if isinstance(scene.get("background"), dict) else "")
+        or scene.get("image")
         or ""
     )
     details = [title, ", ".join(performers), date_str, runtime]
