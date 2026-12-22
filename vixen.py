@@ -26,6 +26,7 @@ import argparse
 import base64
 import concurrent.futures
 import html
+import itertools
 import json
 import math
 import os
@@ -35,6 +36,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -57,7 +59,7 @@ SITES: dict[str, tuple[str, str, str]] = {
 
 HERE = Path(__file__).parent
 GITHUB_REPO = "dokkarrr/adultinfo"
-GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN") or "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"
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
 DEFAULT_PER_PAGE = 12
 DEFAULT_WORKERS = 8
 COOLDOWNS = (5, 15, 45)
@@ -79,6 +81,25 @@ FIELD_NAMES = (
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 _THREAD_LOCAL = threading.local()
+
+
+def load_proxies(raw: str) -> list[str]:
+    """One proxy per line (or comma-separated): host:port:user:password"""
+    proxies = []
+    for item in re.split(r"[\s,]+", raw.strip()):
+        if not item:
+            continue
+        parts = item.split(":", 3)
+        if len(parts) != 4 or not parts[1].isdigit():
+            raise SystemExit("Bad PROXIES entry; expected host:port:user:password")
+        host, port, user, password = parts
+        user, password = (urllib.parse.quote(v, safe="") for v in (user, password))
+        proxies.append(f"http://{user}:{password}@{host}:{port}")
+    return proxies
+
+
+PROXIES = load_proxies(os.environ.get("PROXIES", ""))
+_PROXY_COUNTER = itertools.count()
 
 
 def format_date(iso_str: str) -> str:
@@ -225,13 +246,14 @@ def save_pages(
     os.replace(tmp, db_path)
 
 
-def http_get_text(url: str, referer: str, timeout: int = 20) -> tuple[int, str, str]:
+def _get_once(url: str, referer: str, timeout: int, proxy: str | None) -> tuple[int, str, str]:
     if cffi_requests is not None:
-        sess = getattr(_THREAD_LOCAL, "session", None)
-        if sess is None:
-            sess = cffi_requests.Session(impersonate="chrome")
-            _THREAD_LOCAL.session = sess
-        resp = sess.get(url, timeout=timeout, headers={"Referer": referer})
+        # One session per thread and proxy, so cookies never move between IPs.
+        sessions = _THREAD_LOCAL.__dict__.setdefault("sessions", {})
+        if proxy not in sessions:
+            sessions[proxy] = cffi_requests.Session(impersonate="chrome")
+        kwargs = {"proxies": {"http": proxy, "https": proxy}} if proxy else {}
+        resp = sessions[proxy].get(url, timeout=timeout, headers={"Referer": referer}, **kwargs)
         return resp.status_code, resp.text, resp.headers.get("Retry-After", "")
 
     req = urllib.request.Request(
@@ -242,14 +264,43 @@ def http_get_text(url: str, referer: str, timeout: int = 20) -> tuple[int, str, 
             "Referer": referer,
         },
     )
+    handlers = [urllib.request.ProxyHandler({"http": proxy, "https": proxy})] if proxy else []
+    opener = urllib.request.build_opener(*handlers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             return resp.status, resp.read().decode("utf-8", "ignore"), resp.headers.get("Retry-After", "")
     except urllib.error.HTTPError as exc:
         return exc.code, "", exc.headers.get("Retry-After", "") if exc.headers else ""
 
 
+def http_get_text(url: str, referer: str, timeout: int = 20) -> tuple[int, str, str]:
+    """Fetch through the proxies in turn. Never falls back to a direct connection."""
+    if not PROXIES:
+        return _get_once(url, referer, timeout, None)
+
+    start = next(_PROXY_COUNTER)
+    result = None
+    error = ""
+    for offset in range(len(PROXIES)):
+        proxy = PROXIES[(start + offset) % len(PROXIES)]
+        name = proxy.rsplit("@", 1)[1]  # host:port only, never log credentials
+        try:
+            result = _get_once(url, referer, timeout, proxy)
+        except Exception as exc:
+            error = f"proxy {name}: {type(exc).__name__}"
+            print(f"[proxy] {name} failed ({type(exc).__name__})", flush=True)
+            continue
+        if result[0] == 200:
+            return result
+        print(f"[proxy] {name} returned HTTP {result[0]}", flush=True)
+    if result is not None:
+        return result
+    raise RuntimeError(f"all proxies failed; last was {error}")
+
+
 def push_to_github(local_path: Path, repo_path: str, message: str) -> None:
+    if not GITHUB_TOKEN:
+        raise RuntimeError("--push needs the GITHUB_TOKEN environment variable")
     api_url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{repo_path}"
     hdrs = {
         "Authorization": f"token {GITHUB_TOKEN}",
@@ -291,7 +342,11 @@ def get_build_info(base_url: str, fallback_build_id: str = "") -> tuple[str, int
     last_html = ""
 
     for probe_url in (videos_url, f"{base_url}/"):
-        status, raw_html, _ = http_get_text(probe_url, referer=base_url, timeout=25)
+        try:
+            status, raw_html, _ = http_get_text(probe_url, referer=base_url, timeout=25)
+        except Exception as exc:
+            print(f"Probe {probe_url}: {exc}", flush=True)
+            continue
         last_status, last_html = status, raw_html
         if status == 200 and raw_html:
             m = re.search(r'<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)</script>', raw_html)
@@ -516,6 +571,9 @@ if __name__ == "__main__":
     ap.add_argument("--force", action="store_true", help="re-scrape pages even if already saved")
     ap.add_argument("--push", action="store_true", help="auto-push updated <site>.json to GitHub (dokkarrr/adultinfo)")
     a = ap.parse_args()
+
+    if os.environ.get("GITHUB_ACTIONS") == "true" and not PROXIES:
+        raise SystemExit("PROXIES secret is empty; refusing to scrape from the GitHub runner IP")
 
     sites = resolve_sites(a.site)
     exit_code = 0
