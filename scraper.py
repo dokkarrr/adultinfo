@@ -12,6 +12,7 @@ import asyncio
 import json
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -104,20 +105,28 @@ def key(video: dict) -> str:
     return video["scene_id"] or video["scene_url"]
 
 
+def released(video: dict) -> datetime:
+    try:
+        return datetime.strptime(video["date"], "%b %d, %Y")
+    except ValueError:
+        return datetime.min
+
+
 def save(new: dict, old: dict) -> None:
     merged = {**new, **{k: v for k, v in old.items() if k not in new}}
     tmp = DB.with_suffix(".tmp")
-    tmp.write_text(json.dumps(list(merged.values()), indent=1, ensure_ascii=False),
+    tmp.write_text(json.dumps(sorted(merged.values(), key=released, reverse=True), indent=1, ensure_ascii=False),
                    encoding="utf-8")
     os.replace(tmp, DB)
     print(f"{len(merged) - len(old)} new, {len(merged)} total")
 
 
-async def run(full: bool) -> int:
+async def run(full: bool, start: str = "", end: str = "") -> int:
     old = {}
     if DB.exists():
         old = {key(v): v for v in json.loads(DB.read_text(encoding="utf-8"))}
-    full = full or not old
+    ranged = bool(start or end)
+    full = full or ranged or not old   # a range reads every page in it
     new: dict = {}
 
     def add(soup) -> bool:
@@ -129,9 +138,23 @@ async def run(full: bool) -> int:
     try:
         async with AsyncSession(impersonate="chrome") as session:
             first = await fetch(session, 1)
-            last = get_last_page(first)
-            caught_up = add(first)
-            page = 2
+            total = get_last_page(first)
+
+            def number(value: str, default: int) -> int:
+                if not value:
+                    return default
+                return total if value.lower() == "last" else int(value)
+
+            page, last = number(start, 1), min(number(end, total), total)
+            if not 1 <= page <= last:
+                print(f"ERROR: bad range {page}-{last} (site has {total} pages)",
+                      file=sys.stderr)
+                return 1
+            print(f"Site has {total} pages. Reading from {page} to {last}.")
+            caught_up = False
+            if page == 1:
+                caught_up = add(first)
+                page = 2
             while page <= last and (full or not caught_up):
                 batch = range(page, min(page + WORKERS, last + 1))
                 results = await asyncio.gather(*(fetch(session, p) for p in batch),
@@ -145,10 +168,10 @@ async def run(full: bool) -> int:
                 if errors:
                     raise RuntimeError("; ".join(errors))
                 page = batch.stop
-                print(f"Read {page - 1}/{last} pages")
+                print(f"Read up to page {page - 1} of {last}")
                 await asyncio.sleep(PAUSE)
     except RuntimeError as err:
-        print(f"ERROR: {err}. Incomplete run; rerun with --full.", file=sys.stderr)
+        print(f"ERROR: {err}. Incomplete run; rerun the same range, or use --full.", file=sys.stderr)
         return 1
     finally:
         if new:
@@ -159,4 +182,7 @@ async def run(full: bool) -> int:
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--full", action="store_true", help="read every page")
-    raise SystemExit(asyncio.run(run(ap.parse_args().full)))
+    ap.add_argument("--start-page", default="", help='number or "last" (default 1)')
+    ap.add_argument("--end-page", default="", help='number or "last" (default last)')
+    a = ap.parse_args()
+    raise SystemExit(asyncio.run(run(a.full, a.start_page.strip(), a.end_page.strip())))
