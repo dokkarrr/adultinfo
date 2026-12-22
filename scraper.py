@@ -1,5 +1,5 @@
 """
-Saves the video list to videos.json.
+Saves each site's video list to <site>.json.
 
 A normal run reads new videos first, then any pages still missing, so a run
 that was stopped by the site continues where it left off next time.
@@ -12,19 +12,23 @@ import html
 import json
 import os
 import random
+import re
 import sys
 import time
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from typing import Callable, NamedTuple
+from urllib.parse import parse_qs, urljoin, urlparse
 
 from bs4 import BeautifulSoup
 from curl_cffi import requests
 
 BASE_URL = "https://www.naughtyamerica.com/new-porn-videos"
-DB = Path(__file__).with_name("videos.json")
+HERE = Path(__file__).parent
+NUBILE = "https://nubilefilms.com/video/recent"
+NUBILE_PER_PAGE = 12
 DELAY = 1.5                  # seconds between pages
 COOLDOWNS = (60, 180, 300)   # waits after the site refuses a request
-TIME_LIMIT = 45 * 60         # stop and save before the job times out
+TIME_LIMIT = 40 * 60         # per site; stop and save before the job times out
 
 LABEL = "video no of this page {} /total video no of total videos /entire site no "
 PREFIX = "video no of this page "
@@ -86,28 +90,101 @@ def parse_scenes(soup) -> list[dict]:
     return results
 
 
-async def fetch(session, page: int):
-    url = BASE_URL if page == 1 else f"{BASE_URL}?page={page}"
-    for attempt in range(3):
-        try:
-            resp = await session.get(url, timeout=30)
-            if resp.status_code == 200:
-                soup = BeautifulSoup(resp.text, "html.parser")
-                if parse_scenes(soup):
-                    return soup
-                error = "no video cards"
-            else:
-                error = f"HTTP {resp.status_code}"
-                if resp.status_code in (403, 429):  # blocked: do not retry
+
+def parse_nubile(soup) -> list[dict]:
+    """Find video cards by their links, without relying on CSS class names."""
+    def video_id(a) -> str:
+        match = re.search(r"/video/watch/(\d+)", a.get("href", ""))
+        return match.group(1) if match else ""
+
+    def absolute(url: str) -> str:
+        return urljoin(NUBILE, url)
+
+    date_pattern = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{1,2}, \d{4}"
+    results, seen = [], set()
+    for link in soup.select('a[href*="/video/watch/"]'):
+        vid = video_id(link)
+        if not vid or vid in seen:
+            continue
+        seen.add(vid)
+        # Widen to the largest block that still belongs to this one video
+        card = link
+        while card.parent is not None:
+            if card.find("img") and re.search(date_pattern, card.get_text(" ")):
+                break
+            others = {video_id(a) for a in card.parent.select('a[href*="/video/watch/"]')}
+            if others - {vid, ""}:
+                break
+            card = card.parent
+        date = re.search(date_pattern, card.get_text(" "))
+        if not date:
+            continue
+        titles = [a.get_text(strip=True) or a.get("title", "")
+                  for a in card.select('a[href*="/video/watch/"]')]
+        image = ""
+        for img in card.find_all("img"):
+            for attr in ("data-srcset", "data-src", "data-original", "srcset", "src"):
+                value = (img.get(attr) or "").strip()
+                if value and not value.startswith("data:") and ".svg" not in value:
+                    image = absolute(value.split(",")[0].split()[0])
                     break
-        except Exception as exc:
-            error = str(exc)
-        await asyncio.sleep(2 * (attempt + 1))
-    raise RuntimeError(f"page {page}: {error}")
+            if image:
+                break
+        results.append({
+            "scene_url": absolute(link["href"]),
+            "video_title": next((t for t in titles if t and not t.startswith("/")), ""),
+            "models": [a.get_text(strip=True)
+                       for a in card.select('a[href*="/model/profile/"]')
+                       if a.get_text(strip=True)],
+            "date": date.group(0),
+            "runtime": "",   # the listing does not show one
+            "image_url": image,
+        })
+    return results
 
 
-def page_url(page: int) -> str:
-    return f"{BASE_URL}?page={page}#feedTop"
+class Source(NamedTuple):
+    url: Callable       # page number -> address to fetch
+    link: Callable      # page number -> address written to the JSON
+    parse: Callable
+    last_page: Callable
+
+
+def naughty_america() -> Source:
+    return Source(
+        lambda p: BASE_URL if p == 1 else f"{BASE_URL}?page={p}",
+        lambda p: f"{BASE_URL}?page={p}#feedTop",
+        parse_scenes, get_last_page)
+
+
+def nubile(path: str = "") -> Source:
+    """A listing on nubilefilms.com; path filters it to one network site."""
+    base = NUBILE + path
+
+    def url(page: int) -> str:
+        offset = (page - 1) * NUBILE_PER_PAGE
+        return f"{base}/{offset}" if offset or not path else base
+
+    def last_page(soup) -> int:
+        pattern = re.escape(urlparse(base).path) + r"/(\d+)$"
+        offsets = [int(m.group(1)) for a in soup.select("a[href]")
+                   if (m := re.search(pattern, a["href"]))]
+        return max(offsets, default=0) // NUBILE_PER_PAGE + 1
+
+    return Source(url, url, parse_nubile, last_page)
+
+
+# To add a site: add it here and to the list in scrape.yml. Saved as <name>.json
+SOURCES = {
+    "naughtyamerica": naughty_america(),
+    "nubilefilms": nubile(),                 # whole network
+    "girlsonlyporn": nubile("/website/71"),
+    "hotcrazymess": nubile("/website/29"),
+    "nfbusty": nubile("/website/20"),
+    "thatsitcomshow": nubile("/website/30"),
+}
+SRC = SOURCES["naughtyamerica"]
+DB = HERE / "naughtyamerica.json"
 
 
 def entry(video: dict) -> list:
@@ -158,7 +235,7 @@ def save(records: dict, total: int, per_page: int) -> None:
     blocks = []
     for page, videos in sorted(pages.items()):
         count = min(per_page, total - (page - 1) * per_page)
-        parts = [line(f"page no {page}", page_url(page))]
+        parts = [line(f"page no {page}", SRC.link(page))]
         for on_page, no, fields in videos:
             pairs = [(LABEL.format(page), f"{on_page}/{count}/{no}"), *fields]
             parts.append(",\n".join(line(k, v) for k, v in pairs))
@@ -176,7 +253,7 @@ class Site:
         self.deadline = time.monotonic() + TIME_LIMIT
 
     def fetch(self, page: int):
-        url = BASE_URL if page == 1 else f"{BASE_URL}?page={page}"
+        url = SRC.url(page)
         for wait in (*COOLDOWNS, None):
             if time.monotonic() > self.deadline:
                 raise RuntimeError("time limit reached")
@@ -186,7 +263,7 @@ class Site:
                 error = f"HTTP {resp.status_code}"
                 if resp.status_code == 200:
                     soup = BeautifulSoup(resp.text, "html.parser")
-                    if parse_scenes(soup):
+                    if SRC.parse(soup):
                         return soup
                     error = "no video cards"
                 retry_after = resp.headers.get("Retry-After", "")
@@ -213,7 +290,7 @@ def run(full: bool = False, start: str = "", end: str = "") -> int:
     def read(page: int, soup=None) -> bool:
         """Store one page; return True if all its videos were already saved."""
         nonlocal shift
-        items = parse_scenes(soup or site.fetch(page))
+        items = SRC.parse(soup or site.fetch(page))
         for i, video in enumerate(items, 1):
             url, no = video["scene_url"], (page - 1) * per_page + i
             if shift is None and url in old:
@@ -228,10 +305,10 @@ def run(full: bool = False, start: str = "", end: str = "") -> int:
 
     try:
         first = site.fetch(1)
-        total_pages = get_last_page(first)
-        per_page = len(parse_scenes(first))
+        total_pages = SRC.last_page(first)
+        per_page = len(SRC.parse(first))
         final = first if total_pages == 1 else site.fetch(total_pages)
-        total = (total_pages - 1) * per_page + len(parse_scenes(final))
+        total = (total_pages - 1) * per_page + len(SRC.parse(final))
         print(f"Site has {total_pages} pages, {total} videos.")
 
         def number(value: str, default: int) -> int:
@@ -276,8 +353,17 @@ def run(full: bool = False, start: str = "", end: str = "") -> int:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
+    ap.add_argument("--site", default="all", choices=["all", *SOURCES])
     ap.add_argument("--full", action="store_true", help="read every page again")
     ap.add_argument("--start-page", default="", help='number or "last"')
     ap.add_argument("--end-page", default="", help='number or "last"')
     a = ap.parse_args()
-    raise SystemExit(run(a.full, a.start_page.strip(), a.end_page.strip()))
+    code = 0
+    for name in SOURCES if a.site == "all" else [a.site]:
+        print(f"--- {name} ---", flush=True)
+        SRC, DB = SOURCES[name], HERE / f"{name}.json"
+        old_file = HERE / "videos.json"      # earlier name for Naughty America
+        if name == "naughtyamerica" and old_file.exists() and not DB.exists():
+            old_file.rename(DB)
+        code = max(code, run(a.full, a.start_page.strip(), a.end_page.strip()))
+    raise SystemExit(code)
