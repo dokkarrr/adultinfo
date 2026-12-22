@@ -1,4 +1,4 @@
-name: Scrape
+name: Scrape Naughty America
 
 on:
   schedule:
@@ -6,15 +6,15 @@ on:
   workflow_dispatch:
     inputs:
       site:
-        description: "Which site"
+        description: "Site (Naughty America only)"
         type: choice
-        options: [all, naughtyamerica, nubilefilms, girlsonlyporn, hotcrazymess, nfbusty, thatsitcomshow]
-        default: all
+        options: [naughtyamerica]
+        default: naughtyamerica
       start_page:
         description: 'First page: a number or "last" (blank = 1)'
         type: string
       end_page:
-        description: 'Last page: a number or "last" (blank = last)'
+        description: 'Last page: a number or "last" (blank = same as start_page or last)'
         type: string
       full:
         description: "Read every page"
@@ -25,17 +25,12 @@ permissions:
   contents: write
 
 concurrency:
-  group: scrape
+  group: scrape-naughtyamerica
 
 jobs:
   scrape:
     runs-on: ubuntu-latest
     timeout-minutes: 50
-    strategy:
-      fail-fast: false
-      max-parallel: 1   # one site at a time, to avoid rate limits
-      matrix:
-        site: ${{ fromJSON(inputs.site && inputs.site != 'all' && format('["{0}"]', inputs.site) || '["naughtyamerica","nubilefilms","girlsonlyporn","hotcrazymess","nfbusty","thatsitcomshow"]') }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -48,27 +43,21 @@ jobs:
 
       - run: pip install -r requirements.txt
 
-      - name: Scrape
+      - name: Scrape Naughty America
         env:
-          SITE: ${{ matrix.site }}
           START_PAGE: ${{ inputs.start_page }}
           END_PAGE: ${{ inputs.end_page }}
           FULL: ${{ inputs.full && '--full' || '' }}
-        run: python scraper.py --site "$SITE" --start-page "$START_PAGE" --end-page "$END_PAGE" $FULL
+        run: python scraper.py --site naughtyamerica --start-page "$START_PAGE" --end-page "$END_PAGE" $FULL
 
-      - name: Commit JSON file
+      - name: Commit naughtyamerica.json
         if: always()
-        env:
-          FILE: ${{ matrix.site }}.json
         run: |
-          [ -f "$FILE" ] || exit 0
+          [ -f naughtyamerica.json ] || exit 0
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add "$FILE"
-          if [ "$FILE" = naughtyamerica.json ] && [ ! -f videos.json ]; then
-            git rm --cached --quiet --ignore-unmatch videos.json
-          fi
+          git add naughtyamerica.json
           git diff --cached --quiet && exit 0
-          git commit -m "Update $FILE"
+          git commit -m "Update naughtyamerica.json (page ${START_PAGE:-1})"
           git pull --rebase
           git push
