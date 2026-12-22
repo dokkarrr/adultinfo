@@ -8,7 +8,7 @@ on:
       site:
         description: "Which Vixen Media Group site"
         type: choice
-        options: [all, vixen, blacked, blackedraw, tushy, tushyraw, deeper, slayed, milfy]
+        options: [all, vixen, blacked, blackedraw, tushy, tushyraw, deeper, slayed, milfy, wifey]
         default: all
       start_page:
         description: 'First page: a number or "last" (blank = 1)'
@@ -61,7 +61,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          for f in vixen.json blacked.json blackedraw.json tushy.json tushyraw.json deeper.json slayed.json milfy.json; do
+          for f in vixen.json blacked.json blackedraw.json tushy.json tushyraw.json deeper.json slayed.json milfy.json wifey.json; do
             [ -f "$f" ] && git add "$f"
           done
           git diff --cached --quiet && exit 0
