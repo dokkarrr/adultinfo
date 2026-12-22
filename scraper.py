@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from bs4 import BeautifulSoup, SoupStrainer
+from bs4 import BeautifulSoup
 from curl_cffi import requests
 
 BASE_URL = "https://www.naughtyamerica.com/new-porn-videos"
@@ -41,7 +41,6 @@ FIELD_NAMES = (
     "main video thumnail url",
 )
 
-SCENE_STRAINER = SoupStrainer("div", class_="scene-grid-item")
 PAGE_NUM_RE = re.compile(r"[?&]page=(\d+)")
 _THREAD_LOCAL = threading.local()
 
@@ -71,7 +70,10 @@ def text_of(item, selector: str) -> str:
 
 
 def parse_scenes(raw_html: str) -> list[dict]:
-    soup = BeautifulSoup(raw_html, "html.parser", parse_only=SCENE_STRAINER)
+    idx = raw_html.find("scene-grid-item")
+    if idx == -1:
+        return []
+    soup = BeautifulSoup(raw_html[max(0, idx - 64):], "html.parser")
     results = []
     for item in soup.select(".scene-grid-item"):
         link = item.select_one("a.contain-img") or item.select_one('a[href*="/scene/"]')
