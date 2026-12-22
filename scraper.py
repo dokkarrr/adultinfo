@@ -63,7 +63,8 @@ def get_last_page(soup) -> int:
                 if str(v).isdigit():
                     last = max(last, int(v))
         txt = a.get_text(strip=True)
-        if txt.isdigit() and ("pagination" in " ".join(a.parent.get("class", []) if a.parent else [])):
+        parent_cls = " ".join(a.parent.get("class", [])) if a.parent else ""
+        if txt.isdigit() and "pagination" in parent_cls:
             last = max(last, int(txt))
     for el in soup.select("[data-page]"):
         v = str(el.get("data-page", "")).strip()
@@ -115,7 +116,11 @@ def parse_scenes(soup) -> list[dict]:
             "scene_id": link.get("data-scene-id", ""),
             "video_title": (link.get("title") or "").strip(),
             "site": text_of(item, "a.site-title"),
-            "models": [a.get_text(strip=True) for a in item.select("p.contain-actors a") if a.get_text(strip=True)],
+            "models": [
+                a.get_text(strip=True)
+                for a in item.select("p.contain-actors a")
+                if a.get_text(strip=True)
+            ],
             "runtime": text_of(item, "p.scene-runtime"),
             "date": date,
             "image_url": image_urls[0] if image_urls else "",
@@ -157,7 +162,7 @@ def load_pages() -> dict[int, list[list[tuple[str, str]]]]:
         cur_page = 1
         cur_fields: list[tuple[str, str]] = []
         for key, value in block:
-            m = re.match(r"^pages+nos+(d+)$", str(key).strip(), re.I)
+            m = re.match(r"^page\s+no\s+(\d+)$", str(key).strip(), re.I)
             if m:
                 cur_page = int(m.group(1))
                 pages.setdefault(cur_page, [])
@@ -186,21 +191,11 @@ def save_pages(pages: dict[int, list[list[tuple[str, str]]]]) -> None:
         for on_page, fields in enumerate(videos, 1):
             entire_no = (page - 1) * DEFAULT_PER_PAGE + on_page
             pairs = [(LABEL.format(page), f"{on_page}/{count}/{entire_no}"), *fields]
-            parts.append(",
-".join(line(k, v) for k, v in pairs))
-        blocks.append("{
-" + ",
-
-".join(parts) + "
-}")
+            parts.append(",\n".join(line(k, v) for k, v in pairs))
+        blocks.append("{\n" + ",\n\n".join(parts) + "\n}")
 
     tmp = DB.with_suffix(".tmp")
-    tmp.write_text("[
-" + ",
-
-".join(blocks) + "
-]
-", encoding="utf-8")
+    tmp.write_text("[\n" + ",\n\n".join(blocks) + "\n]\n", encoding="utf-8")
     os.replace(tmp, DB)
 
 
