@@ -1,0 +1,162 @@
+"""
+Collects listing metadata into videos.json.
+
+First run (or --full) reads every page. Later runs stop once they reach
+videos that are already saved.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from bs4 import BeautifulSoup
+from curl_cffi.requests import AsyncSession
+
+BASE_URL = "https://www.naughtyamerica.com/new-porn-videos"
+DB = Path(__file__).with_name("videos.json")
+WORKERS = 4      # pages fetched at once
+PAUSE = 0.5      # seconds between batches
+
+
+def normalize_url(url: str) -> str:
+    url = url.strip()
+    return "https:" + url if url.startswith("//") else url
+
+
+def get_last_page(soup) -> int:
+    last = 1
+    for a in soup.select("ul.pagination a[href]"):
+        qs = parse_qs(urlparse(a["href"]).query)
+        value = qs.get("page", [a.get_text(strip=True)])[0]
+        if value.isdigit():
+            last = max(last, int(value))
+    return last
+
+
+def text_of(item, selector: str) -> str:
+    el = item.select_one(selector)
+    return el.get_text(strip=True) if el else ""
+
+
+def parse_scenes(soup) -> list[dict]:
+    results = []
+    for item in soup.select(".scene-grid-item"):
+        link = item.select_one("a.contain-img")
+
+        date_el = item.select_one("p.entry-date")
+        date = "".join(date_el.find_all(string=True, recursive=False)).strip() if date_el else ""
+
+        image_urls = []
+        img = item.select_one("img.main-scene-img")
+        if img:
+            raw = (img.get("srcset") or img.get("data-srcset")
+                   or img.get("src") or img.get("data-src") or "").strip()
+            if raw:
+                image_urls.append(normalize_url(raw.split(",")[0].split()[0]))
+        for source in item.select("a.contain-img > picture source"):
+            srcset = source.get("srcset") or source.get("data-srcset") or ""
+            for part in srcset.split(","):
+                tokens = part.split()
+                if tokens and normalize_url(tokens[0]) not in image_urls:
+                    image_urls.append(normalize_url(tokens[0]))
+
+        results.append({
+            "scene_id": link.get("data-scene-id", "") if link else "",
+            "video_title": link.get("title", "").strip() if link else "",
+            "site": text_of(item, "a.site-title"),
+            "models": [a.get_text(strip=True) for a in item.select("p.contain-actors a")],
+            "runtime": text_of(item, "p.scene-runtime"),
+            "date": date,
+            "image_url": image_urls[0] if image_urls else "",
+            "image_urls": image_urls,
+            "scene_url": normalize_url(link.get("href", "")) if link else "",
+        })
+    return results
+
+
+async def fetch(session, page: int):
+    url = BASE_URL if page == 1 else f"{BASE_URL}?page={page}"
+    for attempt in range(3):
+        try:
+            resp = await session.get(url, timeout=30)
+            if resp.status_code == 200:
+                soup = BeautifulSoup(resp.text, "html.parser")
+                if parse_scenes(soup):
+                    return soup
+                error = "no video cards"
+            else:
+                error = f"HTTP {resp.status_code}"
+                if resp.status_code in (403, 429):  # blocked: do not retry
+                    break
+        except Exception as exc:
+            error = str(exc)
+        await asyncio.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"page {page}: {error}")
+
+
+def key(video: dict) -> str:
+    return video["scene_id"] or video["scene_url"]
+
+
+def save(new: dict, old: dict) -> None:
+    merged = {**new, **{k: v for k, v in old.items() if k not in new}}
+    tmp = DB.with_suffix(".tmp")
+    tmp.write_text(json.dumps(list(merged.values()), indent=1, ensure_ascii=False),
+                   encoding="utf-8")
+    os.replace(tmp, DB)
+    print(f"{len(merged) - len(old)} new, {len(merged)} total")
+
+
+async def run(full: bool) -> int:
+    old = {}
+    if DB.exists():
+        old = {key(v): v for v in json.loads(DB.read_text(encoding="utf-8"))}
+    full = full or not old
+    new: dict = {}
+
+    def add(soup) -> bool:
+        """Store a page's videos; return True if all were already saved."""
+        items = parse_scenes(soup)
+        new.update({key(v): v for v in items})
+        return all(key(v) in old for v in items)
+
+    try:
+        async with AsyncSession(impersonate="chrome") as session:
+            first = await fetch(session, 1)
+            last = get_last_page(first)
+            caught_up = add(first)
+            page = 2
+            while page <= last and (full or not caught_up):
+                batch = range(page, min(page + WORKERS, last + 1))
+                results = await asyncio.gather(*(fetch(session, p) for p in batch),
+                                               return_exceptions=True)
+                errors = []
+                for result in results:
+                    if isinstance(result, BaseException):
+                        errors.append(str(result))
+                    else:
+                        caught_up = add(result) or caught_up
+                if errors:
+                    raise RuntimeError("; ".join(errors))
+                page = batch.stop
+                print(f"Read {page - 1}/{last} pages")
+                await asyncio.sleep(PAUSE)
+    except RuntimeError as err:
+        print(f"ERROR: {err}. Incomplete run; rerun with --full.", file=sys.stderr)
+        return 1
+    finally:
+        if new:
+            save(new, old)
+    return 0
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--full", action="store_true", help="read every page")
+    raise SystemExit(asyncio.run(run(ap.parse_args().full)))
