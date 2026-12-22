@@ -14,6 +14,7 @@ Sites:
   6. deeper      -> https://www.deeper.com/videos      -> deeper.json
   7. slayed      -> https://www.slayed.com/videos      -> slayed.json
   8. milfy       -> https://www.milfy.com/videos       -> milfy.json
+  9. wifey       -> https://www.wifey.com/videos       -> wifey.json
 
 Saves each site in the exact same structure as naughtyamerica.json.
 Skips pages already saved in <site>.json by default (pass --force to re-scrape).
@@ -51,6 +52,7 @@ SITES: dict[str, tuple[str, str, str]] = {
     "deeper": ("Deeper", "https://www.deeper.com", "6rUA9PGYNZBRrazRwxEfH"),
     "slayed": ("Slayed", "https://www.slayed.com", "1xduAq6J8zfc_7uE78S79"),
     "milfy": ("MILFY", "https://www.milfy.com", "mqY8GhheH_9RwuOr7l8MF"),
+    "wifey": ("WIFEY", "https://www.wifey.com", "XCWHhPHB3MUahO_wWuKpD"),
 }
 
 HERE = Path(__file__).parent
@@ -505,7 +507,7 @@ if __name__ == "__main__":
     ap.add_argument(
         "--site",
         default="all",
-        help="all, or one/comma-separated: vixen, blacked, blackedraw, tushy, tushyraw, deeper, slayed, milfy",
+        help="all, or one/comma-separated: vixen, blacked, blackedraw, tushy, tushyraw, deeper, slayed, milfy, wifey",
     )
     ap.add_argument("--full", action="store_true", help="scrape all missing pages (1..last)")
     ap.add_argument("--start-page", default="", help='first page number or "last"')
