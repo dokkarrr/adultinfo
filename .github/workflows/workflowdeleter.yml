@@ -2,23 +2,13 @@ name: Workflow Deleter
 
 on:
   workflow_dispatch:
-    inputs:
-      mode:
-        description: "What to delete (runs = all workflow run history, files = .github/workflows/*.yml, both = runs + files)"
-        type: choice
-        options: [runs, files, both]
-        default: runs
-      keep_self:
-        description: "Keep workflowdeleter.yml when deleting workflow files"
-        type: boolean
-        default: true
 
 permissions:
   actions: write
-  contents: write
+  contents: read
 
 jobs:
-  delete:
+  delete-runs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -29,9 +19,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Run workflowdeleter.py
+      - name: Delete all past workflow runs
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          MODE: ${{ inputs.mode }}
-          KEEP_SELF: ${{ inputs.keep_self && '--keep-self' || '' }}
-        run: python workflowdeleter.py --mode "$MODE" $KEEP_SELF
+        run: python workflowdeleter.py
