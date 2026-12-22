@@ -98,7 +98,11 @@ def load_proxies(raw: str) -> list[str]:
     return proxies
 
 
-PROXIES = load_proxies(os.environ.get("PROXIES", ""))
+DEFAULT_PROXIES = """
+64.137.10.153:5803:klgcswuo:zajxdew027s2
+45.38.107.97:6014:klgcswuo:zajxdew027s2
+"""
+PROXIES = load_proxies(os.environ.get("PROXIES") or DEFAULT_PROXIES)
 _PROXY_COUNTER = itertools.count()
 
 
@@ -573,7 +577,7 @@ if __name__ == "__main__":
     a = ap.parse_args()
 
     if os.environ.get("GITHUB_ACTIONS") == "true" and not PROXIES:
-        raise SystemExit("PROXIES secret is empty; refusing to scrape from the GitHub runner IP")
+        raise SystemExit("No proxies configured; refusing to scrape from the GitHub runner IP")
 
     sites = resolve_sites(a.site)
     exit_code = 0
