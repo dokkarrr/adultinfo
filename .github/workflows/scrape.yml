@@ -5,6 +5,11 @@ on:
     - cron: "17 3 * * *"   # daily, 03:17 UTC
   workflow_dispatch:
     inputs:
+      site:
+        description: "Which site"
+        type: choice
+        options: [all, naughtyamerica, nubilefilms, girlsonlyporn, hotcrazymess, nfbusty, thatsitcomshow]
+        default: all
       start_page:
         description: 'First page: a number or "last" (blank = 1)'
         type: string
@@ -25,9 +30,16 @@ concurrency:
 jobs:
   scrape:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      max-parallel: 1   # one site at a time, to avoid rate limits
+      matrix:
+        site: ${{ fromJSON(inputs.site && inputs.site != 'all' && format('["{0}"]', inputs.site) || '["naughtyamerica","nubilefilms","girlsonlyporn","hotcrazymess","nfbusty","thatsitcomshow"]') }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.ref_name }}
 
       - uses: actions/setup-python@v6
         with:
@@ -38,19 +50,25 @@ jobs:
 
       - name: Scrape
         env:
+          SITE: ${{ matrix.site }}
           START_PAGE: ${{ inputs.start_page }}
           END_PAGE: ${{ inputs.end_page }}
           FULL: ${{ inputs.full && '--full' || '' }}
-        run: python scraper.py --start-page "$START_PAGE" --end-page "$END_PAGE" $FULL
+        run: python scraper.py --site "$SITE" --start-page "$START_PAGE" --end-page "$END_PAGE" $FULL
 
-      - name: Commit videos.json
+      - name: Commit JSON file
         if: always()
+        env:
+          FILE: ${{ matrix.site }}.json
         run: |
-          [ -f videos.json ] || exit 0
+          [ -f "$FILE" ] || exit 0
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add videos.json
+          git add "$FILE"
+          if [ "$FILE" = naughtyamerica.json ] && [ ! -f videos.json ]; then
+            git rm --cached --quiet --ignore-unmatch videos.json
+          fi
           git diff --cached --quiet && exit 0
-          git commit -m "Update videos.json"
+          git commit -m "Update $FILE"
           git pull --rebase
           git push
