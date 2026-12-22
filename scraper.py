@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import html
 import json
 import os
 import sys
@@ -104,54 +105,71 @@ def page_url(page: int) -> str:
     return f"{BASE_URL}?page={page}#feedTop"
 
 
-def page_url(page: int) -> str:
-    return f"{BASE_URL}?page={page}#feedTop"
-
-
 NO_LABEL = "video no of this page {} /total video no of total videos"
 NO_PREFIX = "video no of this page "
 
 
-def entry(video: dict) -> dict:
-    details = [video["video_title"], ", ".join(video["models"]),
+def entry(video: dict) -> list:
+    details = [html.unescape(video["video_title"]), ", ".join(video["models"]),
                video["date"], video["runtime"]]
-    return {
-        "video url": video["scene_url"],
-        "video title, model name, date runtitme": " | ".join(d for d in details if d),
-        "main video thumnail url": video["image_url"],
-    }
+    return [
+        ("video url", video["scene_url"]),
+        ("video title, model name, date runtitme", " | ".join(d for d in details if d)),
+        ("main video thumnail url", video["image_url"]),
+    ]
 
 
 def load() -> dict:
-    """Read videos.json as {url: (distance from oldest video, details)}."""
+    """Read videos.json as {url: (position on the site, fields)}.
+
+    Each page object repeats its keys, so it is read as a list of pairs.
+    """
     if not DB.exists():
         return {}
+    data = json.loads(DB.read_text(encoding="utf-8"), object_pairs_hook=list)
+    pages = []
+    for block in data:
+        if isinstance(block, list) and block and block[0][0].startswith("page no "):
+            pages.append((int(block[0][0].split()[-1]), block[1:]))
+    if not pages:
+        return {}   # empty, or a file from an older format
+    # The site shows 24 per page; the last page alone can show fewer
+    per_page = max([24] + [int(v.split("/")[1]) for _, pairs in pages
+                           for k, v in pairs if k.startswith(NO_PREFIX)])
     records = {}
-    for item in json.loads(DB.read_text(encoding="utf-8")):
-        if not isinstance(item, dict):
-            continue   # page link
-        label = next((k for k in item if k.startswith(NO_PREFIX)), None)
-        if label is None:
-            continue   # a file from an older format
-        no, total = map(int, item.pop(label).split("/"))
-        records[item["video url"]] = (total - no, item)
+    for page, pairs in pages:
+        for i in range(0, len(pairs), 4):
+            on_page = int(pairs[i][1].split("/")[0])
+            fields = pairs[i + 1:i + 4]
+            records[fields[0][1]] = ((page - 1) * per_page + on_page, fields)
     return records
 
 
-def save(new: dict, old: dict, total: int, per_page: int) -> None:
-    merged = {**old, **new}
+def line(key: str, value: str) -> str:
+    return f" {json.dumps(key)}: {json.dumps(value, ensure_ascii=False)}"
+
+
+def save(new: dict, old: dict, shift: int, total: int, per_page: int) -> None:
+    # New uploads push saved videos down by "shift" places
+    merged = {url: (no + shift, f) for url, (no, f) in old.items()}
+    merged.update(new)
     pages: dict = {}
-    # Counting from the oldest video keeps numbers right when new ones are added
-    for from_oldest, v in sorted(merged.values(), key=lambda r: -r[0]):
-        no = total - from_oldest
+    for no, fields in sorted(merged.values(), key=lambda r: r[0]):
         page, on_page = divmod(no - 1, per_page)
-        pages.setdefault(page + 1, []).append(
-            {NO_LABEL.format(on_page + 1): f"{no}/{total}", **v})
-    data: list = []
+        pages.setdefault(page + 1, []).append((on_page + 1, fields))
+
+    blocks = []
     for page in sorted(pages):
-        data += [page_url(page), *pages[page], page_url(page)]
+        count = min(per_page, total - (page - 1) * per_page)
+        videos = []
+        for on_page, fields in pages[page]:
+            pairs = [(NO_LABEL.format(on_page), f"{on_page}/{count}"), *fields]
+            videos.append(",\n".join(line(k, v) for k, v in pairs))
+        head = line(f"page no {page}", page_url(page))
+        blocks.append("{\n" + head + ",\n\n" + ",\n\n".join(videos) + "\n}")
+
     tmp = DB.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.write_text("[\n" + ",\n\n".join(blocks) + "\n]\n", encoding="utf-8")
     os.replace(tmp, DB)
     print(f"{len(merged) - len(old)} new, {len(merged)}/{total} saved")
 
@@ -162,14 +180,14 @@ async def run(full: bool, start: str = "", end: str = "") -> int:
     full = full or ranged or not old   # a range reads every page in it
     new: dict = {}
 
-    total = total_pages = per_page = 0
+    total = total_pages = per_page = shift = 0
 
     def add(soup, page: int) -> bool:
         """Store a page's videos; return True if all were already saved."""
         items = parse_scenes(soup)
         for i, video in enumerate(items, 1):
             no = (page - 1) * per_page + i
-            new[video["scene_url"]] = (total - no, entry(video))
+            new[video["scene_url"]] = (no, entry(video))
         return all(v["scene_url"] in old for v in items)
 
     try:
@@ -191,6 +209,11 @@ async def run(full: bool, start: str = "", end: str = "") -> int:
                       file=sys.stderr)
                 return 1
             print(f"Site has {total_pages} pages, {total} videos. Reading from {page} to {last}.")
+            # Page 1 shows how far saved videos have moved since the last run
+            for no, video in enumerate(parse_scenes(first), 1):
+                if video["scene_url"] in old:
+                    shift = no - old[video["scene_url"]][0]
+                    break
             caught_up = False
             if page == 1:
                 caught_up = add(first, 1)
@@ -215,7 +238,7 @@ async def run(full: bool, start: str = "", end: str = "") -> int:
         return 1
     finally:
         if new:
-            save(new, old, total, per_page)
+            save(new, old, shift, total, per_page)
     return 0
 
 
