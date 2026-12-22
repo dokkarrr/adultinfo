@@ -5,6 +5,12 @@ on:
     - cron: "17 3 * * *"   # daily, 03:17 UTC
   workflow_dispatch:
     inputs:
+      start_page:
+        description: 'First page: a number or "last" (blank = 1)'
+        type: string
+      end_page:
+        description: 'Last page: a number or "last" (blank = last)'
+        type: string
       full:
         description: "Read every page"
         type: boolean
@@ -30,7 +36,12 @@ jobs:
 
       - run: pip install -r requirements.txt
 
-      - run: python scraper.py ${{ inputs.full && '--full' || '' }}
+      - name: Scrape
+        env:
+          START_PAGE: ${{ inputs.start_page }}
+          END_PAGE: ${{ inputs.end_page }}
+          FULL: ${{ inputs.full && '--full' || '' }}
+        run: python scraper.py --start-page "$START_PAGE" --end-page "$END_PAGE" $FULL
 
       - name: Commit videos.json
         if: always()
