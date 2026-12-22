@@ -41,15 +41,15 @@ try:
 except ImportError:
     cffi_requests = None
 
-SITES: dict[str, tuple[str, str]] = {
-    "vixen": ("Vixen", "https://www.vixen.com"),
-    "blacked": ("Blacked", "https://www.blacked.com"),
-    "blackedraw": ("Blacked Raw", "https://www.blackedraw.com"),
-    "tushy": ("Tushy", "https://www.tushy.com"),
-    "tushyraw": ("Tushy Raw", "https://www.tushyraw.com"),
-    "deeper": ("Deeper", "https://www.deeper.com"),
-    "slayed": ("Slayed", "https://www.slayed.com"),
-    "milfy": ("MILFY", "https://www.milfy.com"),
+SITES: dict[str, tuple[str, str, str]] = {
+    "vixen": ("Vixen", "https://www.vixen.com", "Cp8fNsieRdJx4oM24DfKY"),
+    "blacked": ("Blacked", "https://www.blacked.com", "MkzUeKWY2F4TRuYoGoVSe"),
+    "blackedraw": ("Blacked Raw", "https://www.blackedraw.com", "km2Dm_0tkZbvz7DNg7j4z"),
+    "tushy": ("Tushy", "https://www.tushy.com", "VAzTOsz6kFlwfB89Wc8N9"),
+    "tushyraw": ("Tushy Raw", "https://www.tushyraw.com", "wJeBsTCV8iMjqt24tm82L"),
+    "deeper": ("Deeper", "https://www.deeper.com", "6rUA9PGYNZBRrazRwxEfH"),
+    "slayed": ("Slayed", "https://www.slayed.com", "1xduAq6J8zfc_7uE78S79"),
+    "milfy": ("MILFY", "https://www.milfy.com", "mqY8GhheH_9RwuOr7l8MF"),
 }
 
 HERE = Path(__file__).parent
@@ -244,24 +244,42 @@ def http_get_text(url: str, referer: str, timeout: int = 20) -> tuple[int, str, 
         return exc.code, "", exc.headers.get("Retry-After", "") if exc.headers else ""
 
 
-def get_build_info(base_url: str) -> tuple[str, int, int, list[dict]]:
+def get_build_info(base_url: str, fallback_build_id: str = "") -> tuple[str, int, int, list[dict]]:
     videos_url = f"{base_url}/videos"
     status, raw_html, _ = http_get_text(videos_url, referer=base_url, timeout=25)
-    if status != 200:
-        raise RuntimeError(f"Failed to load {videos_url}: HTTP {status}")
-    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)</script>', raw_html)
-    if not m:
-        raise RuntimeError(f"Could not find __NEXT_DATA__ on {videos_url}")
-    nd = json.loads(m.group(1))
-    build_id = nd.get("buildId") or ""
-    if not build_id:
-        raise RuntimeError(f"Missing buildId in __NEXT_DATA__ for {videos_url}")
-    pp = nd.get("props", {}).get("pageProps", {})
-    page_size = int(pp.get("pageSize") or DEFAULT_PER_PAGE)
-    total_count = int(pp.get("totalCount") or 0)
-    total_pages = max(1, math.ceil(total_count / page_size)) if total_count else 1
-    page1_items = parse_edges(pp, videos_url)
-    return build_id, total_pages, page_size, page1_items
+    if status == 200 and raw_html:
+        m = re.search(r'<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)</script>', raw_html)
+        if m:
+            nd = json.loads(m.group(1))
+            build_id = nd.get("buildId") or fallback_build_id
+            if build_id:
+                pp = nd.get("props", {}).get("pageProps", {})
+                page_size = int(pp.get("pageSize") or DEFAULT_PER_PAGE)
+                total_count = int(pp.get("totalCount") or 0)
+                total_pages = max(1, math.ceil(total_count / page_size)) if total_count else 1
+                page1_items = parse_edges(pp, videos_url)
+                return build_id, total_pages, page_size, page1_items
+
+    # Fallback: try direct _next/data/<fallback_build_id>/videos.json if HTML lacked __NEXT_DATA__
+    if fallback_build_id:
+        data_url = f"{base_url}/_next/data/{fallback_build_id}/videos.json"
+        d_status, d_body, _ = http_get_text(data_url, referer=videos_url, timeout=25)
+        if d_status == 200 and d_body and d_body.lstrip().startswith("{"):
+            data = json.loads(d_body)
+            pp = data.get("pageProps") or {}
+            page_size = int(pp.get("pageSize") or DEFAULT_PER_PAGE)
+            total_count = int(pp.get("totalCount") or 0)
+            total_pages = max(1, math.ceil(total_count / page_size)) if total_count else 1
+            page1_items = parse_edges(pp, videos_url)
+            if page1_items:
+                return fallback_build_id, total_pages, page_size, page1_items
+
+    title_m = re.search(r"<title[^>]*>([\s\S]*?)</title>", raw_html or "", re.I)
+    page_title = re.sub(r"\s+", " ", title_m.group(1)).strip()[:120] if title_m else "no title"
+    raise RuntimeError(
+        f"Could not load Vixen data on {videos_url} (HTML HTTP {status}, title={page_title!r}; "
+        f"site may be serving a geo/age/bot gate to this runner IP)"
+    )
 
 
 def fetch_page(
@@ -312,7 +330,7 @@ def run_site(
     workers: int = DEFAULT_WORKERS,
     force: bool = False,
 ) -> int:
-    label, base_url = SITES[site_key]
+    label, base_url, fallback_build_id = SITES[site_key]
     videos_url = f"{base_url}/videos"
     db_path = HERE / f"{site_key}.json"
     t0 = time.monotonic()
@@ -325,7 +343,7 @@ def run_site(
 
     print(f"--- {label} ({site_key} -> {db_path.name}, workers={workers}, skip_existing={not force}) ---", flush=True)
     try:
-        build_id, total_pages, per_page, page1_items = get_build_info(base_url)
+        build_id, total_pages, per_page, page1_items = get_build_info(base_url, fallback_build_id)
     except Exception as exc:
         print(f"ERROR [{site_key}]: {exc}", file=sys.stderr)
         return 1
