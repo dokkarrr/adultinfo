@@ -1,28 +1,33 @@
 """
-Collects listing metadata into videos.json.
+Saves the video list to videos.json.
 
-First run (or --full) reads every page. Later runs stop once they reach
-videos that are already saved.
+A normal run reads new videos first, then any pages still missing, so a run
+that was stopped by the site continues where it left off next time.
 """
 
 from __future__ import annotations
 
 import argparse
-import asyncio
 import html
 import json
 import os
+import random
 import sys
+import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from bs4 import BeautifulSoup
-from curl_cffi.requests import AsyncSession
+from curl_cffi import requests
 
 BASE_URL = "https://www.naughtyamerica.com/new-porn-videos"
 DB = Path(__file__).with_name("videos.json")
-WORKERS = 4      # pages fetched at once
-PAUSE = 0.5      # seconds between batches
+DELAY = 1.5                  # seconds between pages
+COOLDOWNS = (60, 180, 300)   # waits after the site refuses a request
+TIME_LIMIT = 45 * 60         # stop and save before the job times out
+
+LABEL = "video no of this page {} /total video no of total videos /entire site no "
+PREFIX = "video no of this page "
 
 
 def normalize_url(url: str) -> str:
@@ -105,11 +110,6 @@ def page_url(page: int) -> str:
     return f"{BASE_URL}?page={page}#feedTop"
 
 
-NO_LABEL = "video no of this page {} /total video no of total videos"
-NO_PREFIX = "video no of this page "
-SITE_LABEL = "total video no of entire site"
-
-
 def entry(video: dict) -> list:
     details = [html.unescape(video["video_title"]), ", ".join(video["models"]),
                video["date"], video["runtime"]]
@@ -121,134 +121,163 @@ def entry(video: dict) -> list:
 
 
 def load() -> dict:
-    """Read videos.json as {url: (position on the site, fields)}.
-
-    Each page object repeats its keys, so it is read as a list of pairs.
-    """
+    """Read videos.json as {url: (number on the entire site, fields)}."""
     if not DB.exists():
         return {}
-    data = json.loads(DB.read_text(encoding="utf-8"), object_pairs_hook=list)
-    pages = []
-    for block in data:
-        if isinstance(block, list) and block and block[0][0].startswith("page no "):
-            pages.append((int(block[0][0].split()[-1]), block[1:]))
-    if not pages:
-        return {}   # empty, or a file from an older format
-    # The site shows 24 per page; the last page alone can show fewer
-    per_page = max([24] + [int(v.split("/")[1]) for _, pairs in pages
-                           for k, v in pairs if k.startswith(NO_PREFIX)])
     records = {}
-    for page, pairs in pages:
-        for i, (label, value) in enumerate(pairs):
-            if label.startswith(NO_PREFIX):
-                on_page = int(value.split("/")[0])
-                fields = [p for p in pairs[i + 1:i + 5] if p[0] != SITE_LABEL][:3]
-                records[fields[0][1]] = ((page - 1) * per_page + on_page, fields)
+    names = ("video url", "video title, model name, date runtitme",
+             "main video thumnail url")
+    # Keys repeat inside a page block, so read each block as a list of pairs
+    for block in json.loads(DB.read_text(encoding="utf-8"), object_pairs_hook=list):
+        if not isinstance(block, list):
+            continue
+        number, fields = None, []
+        for key, value in block:
+            if key.startswith(PREFIX):
+                parts = value.split("/")
+                number = int(parts[2]) if len(parts) == 3 else None
+                fields = []
+            elif key == "total video no of entire site":   # previous format
+                number = int(value.split("/")[0])
+            elif key in names:
+                fields.append((key, value))
+                if len(fields) == 3 and number:
+                    records[fields[0][1]] = (number, fields)
     return records
 
 
-def line(key: str, value: str) -> str:
-    return f" {json.dumps(key)}: {json.dumps(value, ensure_ascii=False)}"
+def save(records: dict, total: int, per_page: int) -> None:
+    def line(key: str, value: str) -> str:
+        return f" {json.dumps(key)}: {json.dumps(value, ensure_ascii=False)}"
 
-
-def save(new: dict, old: dict, shift: int, total: int, per_page: int) -> None:
-    # New uploads push saved videos down by "shift" places
-    merged = {url: (no + shift, f) for url, (no, f) in old.items()}
-    merged.update(new)
     pages: dict = {}
-    for no, fields in sorted(merged.values(), key=lambda r: r[0]):
-        page, on_page = divmod(no - 1, per_page)
-        pages.setdefault(page + 1, []).append((on_page + 1, no, fields))
+    for no, fields in sorted(records.values(), key=lambda r: r[0]):
+        page, index = divmod(no - 1, per_page)
+        pages.setdefault(page + 1, []).append((index + 1, no, fields))
 
     blocks = []
-    for page in sorted(pages):
+    for page, videos in sorted(pages.items()):
         count = min(per_page, total - (page - 1) * per_page)
-        videos = []
-        for on_page, no, fields in pages[page]:
-            pairs = [(NO_LABEL.format(on_page), f"{on_page}/{count}"),
-                     (SITE_LABEL, f"{no}/{total}"), *fields]
-            videos.append(",\n".join(line(k, v) for k, v in pairs))
-        head = line(f"page no {page}", page_url(page))
-        blocks.append("{\n" + head + ",\n\n" + ",\n\n".join(videos) + "\n}")
+        parts = [line(f"page no {page}", page_url(page))]
+        for on_page, no, fields in videos:
+            pairs = [(LABEL.format(page), f"{on_page}/{count}/{no}"), *fields]
+            parts.append(",\n".join(line(k, v) for k, v in pairs))
+        blocks.append("{\n" + ",\n\n".join(parts) + "\n}")
 
     tmp = DB.with_suffix(".tmp")
     tmp.write_text("[\n" + ",\n\n".join(blocks) + "\n]\n", encoding="utf-8")
     os.replace(tmp, DB)
-    print(f"{len(merged) - len(old)} new, {len(merged)}/{total} saved")
 
 
-async def run(full: bool, start: str = "", end: str = "") -> int:
+class Site:
+    def __init__(self):
+        self.session = requests.Session(impersonate="chrome")
+        self.delay = DELAY
+        self.deadline = time.monotonic() + TIME_LIMIT
+
+    def fetch(self, page: int):
+        url = BASE_URL if page == 1 else f"{BASE_URL}?page={page}"
+        for wait in (*COOLDOWNS, None):
+            if time.monotonic() > self.deadline:
+                raise RuntimeError("time limit reached")
+            time.sleep(self.delay + random.uniform(0, 1))
+            try:
+                resp = self.session.get(url, timeout=30)
+                error = f"HTTP {resp.status_code}"
+                if resp.status_code == 200:
+                    soup = BeautifulSoup(resp.text, "html.parser")
+                    if parse_scenes(soup):
+                        return soup
+                    error = "no video cards"
+                retry_after = resp.headers.get("Retry-After", "")
+                if wait and retry_after.isdigit():
+                    wait = max(wait, int(retry_after))
+            except Exception as exc:
+                error = str(exc)
+            if wait is None:
+                break
+            self.delay = min(self.delay * 1.5, 10)   # stay slower from now on
+            print(f"Page {page}: {error}. Waiting {wait}s.", flush=True)
+            time.sleep(wait)
+        raise RuntimeError(f"page {page}: {error}")
+
+
+def run(full: bool = False, start: str = "", end: str = "") -> int:
     old = load()
-    ranged = bool(start or end)
-    full = full or ranged or not old   # a range reads every page in it
     new: dict = {}
+    site = Site()
+    total = per_page = 0
+    shift = None          # how far saved videos moved since the last run
+    stopped = ""
 
-    total = total_pages = per_page = shift = 0
-
-    def add(soup, page: int) -> bool:
-        """Store a page's videos; return True if all were already saved."""
-        items = parse_scenes(soup)
+    def read(page: int, soup=None) -> bool:
+        """Store one page; return True if all its videos were already saved."""
+        nonlocal shift
+        items = parse_scenes(soup or site.fetch(page))
         for i, video in enumerate(items, 1):
-            no = (page - 1) * per_page + i
-            new[video["scene_url"]] = (no, entry(video))
+            url, no = video["scene_url"], (page - 1) * per_page + i
+            if shift is None and url in old:
+                shift = no - old[url][0]
+            new[url] = (no, entry(video))
+        print(f"Read page {page}", flush=True)
         return all(v["scene_url"] in old for v in items)
 
+    def merged() -> dict:
+        moved = {u: (no + (shift or 0), f) for u, (no, f) in old.items()}
+        return {**moved, **new}
+
     try:
-        async with AsyncSession(impersonate="chrome") as session:
-            first = await fetch(session, 1)
-            total_pages = get_last_page(first)
-            per_page = len(parse_scenes(first))
-            final = first if total_pages == 1 else await fetch(session, total_pages)
-            total = (total_pages - 1) * per_page + len(parse_scenes(final))
+        first = site.fetch(1)
+        total_pages = get_last_page(first)
+        per_page = len(parse_scenes(first))
+        final = first if total_pages == 1 else site.fetch(total_pages)
+        total = (total_pages - 1) * per_page + len(parse_scenes(final))
+        print(f"Site has {total_pages} pages, {total} videos.")
 
-            def number(value: str, default: int) -> int:
-                if not value:
-                    return default
-                return total_pages if value.lower() == "last" else int(value)
+        def number(value: str, default: int) -> int:
+            if not value:
+                return default
+            return total_pages if value.lower() == "last" else int(value)
 
-            page, last = number(start, 1), min(number(end, total_pages), total_pages)
-            if not 1 <= page <= last:
-                print(f"ERROR: bad range {page}-{last} (site has {total_pages} pages)",
-                      file=sys.stderr)
+        if start or end:
+            a, b = number(start, 1), min(number(end, total_pages), total_pages)
+            if not 1 <= a <= b:
+                print(f"ERROR: bad range {a}-{b}", file=sys.stderr)
                 return 1
-            print(f"Site has {total_pages} pages, {total} videos. Reading from {page} to {last}.")
-            # Page 1 shows how far saved videos have moved since the last run
-            for no, video in enumerate(parse_scenes(first), 1):
-                if video["scene_url"] in old:
-                    shift = no - old[video["scene_url"]][0]
-                    break
-            caught_up = False
-            if page == 1:
-                caught_up = add(first, 1)
-                page = 2
-            while page <= last and (full or not caught_up):
-                batch = range(page, min(page + WORKERS, last + 1))
-                results = await asyncio.gather(*(fetch(session, p) for p in batch),
-                                               return_exceptions=True)
-                errors = []
-                for number_, result in zip(batch, results):
-                    if isinstance(result, BaseException):
-                        errors.append(str(result))
-                    else:
-                        caught_up = add(result, number_) or caught_up
-                if errors:
-                    raise RuntimeError("; ".join(errors))
-                page = batch.stop
-                print(f"Read up to page {page - 1} of {last}")
-                await asyncio.sleep(PAUSE)
+            for page in range(a, b + 1):
+                read(page, first if page == 1 else None)
+        elif full or not old:
+            for page in range(1, total_pages + 1):
+                read(page, first if page == 1 else None)
+        else:
+            page, caught_up = 1, read(1, first)
+            while not caught_up and page < total_pages:
+                page += 1
+                caught_up = read(page)
+            # Fill the pages an earlier run did not reach
+            have = {no for no, _ in merged().values()}
+            for p in range(1, total_pages + 1):
+                last_no = min(p * per_page, total)
+                if any(n not in have for n in range((p - 1) * per_page + 1, last_no + 1)):
+                    read(p)
     except RuntimeError as err:
-        print(f"ERROR: {err}. Incomplete run; rerun the same range, or use --full.", file=sys.stderr)
+        stopped = str(err)
+
+    if not new:
+        print(f"ERROR: {stopped or 'nothing was read'}", file=sys.stderr)
         return 1
-    finally:
-        if new:
-            save(new, old, shift, total, per_page)
+    records = merged()
+    save(records, total, per_page)
+    print(f"{len(records) - len(old)} new, {len(records)}/{total} saved")
+    if stopped:   # progress is saved, so this is a warning, not a failure
+        print(f"::warning::Stopped early ({stopped}). Run again to continue.")
     return 0
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--full", action="store_true", help="read every page")
-    ap.add_argument("--start-page", default="", help='number or "last" (default 1)')
-    ap.add_argument("--end-page", default="", help='number or "last" (default last)')
+    ap.add_argument("--full", action="store_true", help="read every page again")
+    ap.add_argument("--start-page", default="", help='number or "last"')
+    ap.add_argument("--end-page", default="", help='number or "last"')
     a = ap.parse_args()
-    raise SystemExit(asyncio.run(run(a.full, a.start_page.strip(), a.end_page.strip())))
+    raise SystemExit(run(a.full, a.start_page.strip(), a.end_page.strip()))
