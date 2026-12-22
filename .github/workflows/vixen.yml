@@ -49,6 +49,7 @@ jobs:
 
       - name: Scrape Vixen Media Group
         env:
+          PROXIES: ${{ secrets.PROXIES }}
           SITE: ${{ inputs.site || 'all' }}
           START_PAGE: ${{ inputs.start_page }}
           END_PAGE: ${{ inputs.end_page }}
