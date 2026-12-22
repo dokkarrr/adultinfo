@@ -22,6 +22,7 @@ Skips pages already saved in <site>.json by default (pass --force to re-scrape).
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
 import html
 import json
@@ -53,6 +54,8 @@ SITES: dict[str, tuple[str, str, str]] = {
 }
 
 HERE = Path(__file__).parent
+GITHUB_REPO = "dokkarrr/adultinfo"
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN") or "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"
 DEFAULT_PER_PAGE = 12
 DEFAULT_WORKERS = 8
 COOLDOWNS = (5, 15, 45)
@@ -244,25 +247,77 @@ def http_get_text(url: str, referer: str, timeout: int = 20) -> tuple[int, str, 
         return exc.code, "", exc.headers.get("Retry-After", "") if exc.headers else ""
 
 
+def push_to_github(local_path: Path, repo_path: str, message: str) -> None:
+    api_url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{repo_path}"
+    hdrs = {
+        "Authorization": f"token {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "vixen-scraper",
+        "Content-Type": "application/json",
+    }
+    sha = None
+    try:
+        req = urllib.request.Request(api_url, headers=hdrs)
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            sha = json.loads(resp.read().decode("utf-8")).get("sha")
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+    payload = {
+        "message": message,
+        "content": base64.b64encode(local_path.read_bytes()).decode("ascii"),
+        "branch": "main",
+    }
+    if sha:
+        payload["sha"] = sha
+    put_req = urllib.request.Request(
+        api_url,
+        data=json.dumps(payload).encode("utf-8"),
+        method="PUT",
+        headers=hdrs,
+    )
+    with urllib.request.urlopen(put_req, timeout=30) as resp:
+        res = json.loads(resp.read().decode("utf-8"))
+        commit_sha = (res.get("commit") or {}).get("sha", "")[:7]
+        print(f"[github] Pushed {repo_path} -> {commit_sha}", flush=True)
+
+
 def get_build_info(base_url: str, fallback_build_id: str = "") -> tuple[str, int, int, list[dict]]:
     videos_url = f"{base_url}/videos"
-    status, raw_html, _ = http_get_text(videos_url, referer=base_url, timeout=25)
-    if status == 200 and raw_html:
-        m = re.search(r'<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)</script>', raw_html)
-        if m:
-            nd = json.loads(m.group(1))
-            build_id = nd.get("buildId") or fallback_build_id
-            if build_id:
-                pp = nd.get("props", {}).get("pageProps", {})
-                page_size = int(pp.get("pageSize") or DEFAULT_PER_PAGE)
-                total_count = int(pp.get("totalCount") or 0)
-                total_pages = max(1, math.ceil(total_count / page_size)) if total_count else 1
-                page1_items = parse_edges(pp, videos_url)
-                return build_id, total_pages, page_size, page1_items
+    detected_bid = ""
+    last_status = 0
+    last_html = ""
 
-    # Fallback: try direct _next/data/<fallback_build_id>/videos.json if HTML lacked __NEXT_DATA__
-    if fallback_build_id:
-        data_url = f"{base_url}/_next/data/{fallback_build_id}/videos.json"
+    for probe_url in (videos_url, f"{base_url}/"):
+        status, raw_html, _ = http_get_text(probe_url, referer=base_url, timeout=25)
+        last_status, last_html = status, raw_html
+        if status == 200 and raw_html:
+            m = re.search(r'<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)</script>', raw_html)
+            if m:
+                nd = json.loads(m.group(1))
+                build_id = nd.get("buildId") or fallback_build_id
+                pp = nd.get("props", {}).get("pageProps", {})
+                page1_items = parse_edges(pp, videos_url)
+                if build_id and page1_items:
+                    page_size = int(pp.get("pageSize") or DEFAULT_PER_PAGE)
+                    total_count = int(pp.get("totalCount") or 0)
+                    total_pages = max(1, math.ceil(total_count / page_size)) if total_count else 1
+                    return build_id, total_pages, page_size, page1_items
+                if build_id:
+                    detected_bid = build_id
+            if not detected_bid:
+                bm = (
+                    re.search(r'"buildId"\s*:\s*"([^"]+)"', raw_html)
+                    or re.search(r'/_next/static/([^/]+)/_buildManifest\.js', raw_html)
+                )
+                if bm:
+                    detected_bid = bm.group(1)
+            if detected_bid:
+                break
+
+    # Direct _next/data/<buildId>/videos.json fetch (works even when "/" was used for buildId)
+    for bid in dict.fromkeys([b for b in (detected_bid, fallback_build_id) if b]):
+        data_url = f"{base_url}/_next/data/{bid}/videos.json"
         d_status, d_body, _ = http_get_text(data_url, referer=videos_url, timeout=25)
         if d_status == 200 and d_body and d_body.lstrip().startswith("{"):
             data = json.loads(d_body)
@@ -272,12 +327,12 @@ def get_build_info(base_url: str, fallback_build_id: str = "") -> tuple[str, int
             total_pages = max(1, math.ceil(total_count / page_size)) if total_count else 1
             page1_items = parse_edges(pp, videos_url)
             if page1_items:
-                return fallback_build_id, total_pages, page_size, page1_items
+                return bid, total_pages, page_size, page1_items
 
-    title_m = re.search(r"<title[^>]*>([\s\S]*?)</title>", raw_html or "", re.I)
+    title_m = re.search(r"<title[^>]*>([\s\S]*?)</title>", last_html or "", re.I)
     page_title = re.sub(r"\s+", " ", title_m.group(1)).strip()[:120] if title_m else "no title"
     raise RuntimeError(
-        f"Could not load Vixen data on {videos_url} (HTML HTTP {status}, title={page_title!r}; "
+        f"Could not load Vixen data on {videos_url} (HTML HTTP {last_status}, title={page_title!r}; "
         f"site may be serving a geo/age/bot gate to this runner IP)"
     )
 
@@ -329,6 +384,7 @@ def run_site(
     end: str = "",
     workers: int = DEFAULT_WORKERS,
     force: bool = False,
+    push: bool = False,
 ) -> int:
     label, base_url, fallback_build_id = SITES[site_key]
     videos_url = f"{base_url}/videos"
@@ -421,6 +477,8 @@ def run_site(
         f"skipped {skipped_pages} existing; saved {len(pages)} page(s), {total_saved} total videos to {db_path.name}",
         flush=True,
     )
+    if push:
+        push_to_github(db_path, db_path.name, f"Update {db_path.name} ({len(pages)} pages, {total_saved} videos)")
     if errors:
         print(f"::warning::[{site_key}] {len(errors)} page(s) failed ({errors[0]}). Progress saved.")
     return 0
@@ -454,11 +512,12 @@ if __name__ == "__main__":
     ap.add_argument("--end-page", default="", help='last page number or "last"')
     ap.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="parallel threads (default 8)")
     ap.add_argument("--force", action="store_true", help="re-scrape pages even if already saved")
+    ap.add_argument("--push", action="store_true", help="auto-push updated <site>.json to GitHub (dokkarrr/adultinfo)")
     a = ap.parse_args()
 
     sites = resolve_sites(a.site)
     exit_code = 0
     for sk in sites:
-        rc = run_site(sk, a.full, a.start_page.strip(), a.end_page.strip(), a.workers, a.force)
+        rc = run_site(sk, a.full, a.start_page.strip(), a.end_page.strip(), a.workers, a.force, a.push)
         exit_code = max(exit_code, rc)
     raise SystemExit(exit_code)
