@@ -1,25 +1,26 @@
 """
-Naughty America video scraper -> naughtyamerica.json
+Fast concurrent Naughty America scraper -> naughtyamerica.json
 
-Fast single-page or multi-page scraping with clean page-level merging so
-any requested page (1..550) can be fetched on demand without overwriting
-already-saved pages.
+Uses thread-pooled curl_cffi sessions + targeted HTML parsing for high-speed
+single-page, range, or full-site (1..550) scraping with clean page-level merging.
 """
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import html
 import json
 import os
 import random
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, SoupStrainer
 from curl_cffi import requests
 
 BASE_URL = "https://www.naughtyamerica.com/new-porn-videos"
@@ -27,9 +28,10 @@ HERE = Path(__file__).parent
 DB = HERE / "naughtyamerica.json"
 DEFAULT_PER_PAGE = 24
 FALLBACK_LAST_PAGE = 550
-DELAY = 1.2
-COOLDOWNS = (15, 45, 120)
+DEFAULT_WORKERS = 8
+COOLDOWNS = (5, 15, 45)
 TIME_LIMIT = 40 * 60
+CHECKPOINT_EVERY = 25
 
 LABEL = "video no of this page {} /total video no of total videos /entire site no "
 PREFIX = "video no of this page "
@@ -38,6 +40,10 @@ FIELD_NAMES = (
     "video title, model name, date runtitme",
     "main video thumnail url",
 )
+
+SCENE_STRAINER = SoupStrainer("div", class_="scene-grid-item")
+PAGE_NUM_RE = re.compile(r"[?&]page=(\d+)")
+_THREAD_LOCAL = threading.local()
 
 
 def normalize_url(url: str) -> str:
@@ -53,23 +59,9 @@ def page_link(page: int) -> str:
     return f"{BASE_URL}?page={page}#feedTop"
 
 
-def get_last_page(soup) -> int:
-    last = 0
-    for a in soup.select("a[href]"):
-        href = a.get("href", "")
-        if "page=" in href:
-            qs = parse_qs(urlparse(href).query)
-            for v in qs.get("page", []):
-                if str(v).isdigit():
-                    last = max(last, int(v))
-        txt = a.get_text(strip=True)
-        parent_cls = " ".join(a.parent.get("class", [])) if a.parent else ""
-        if txt.isdigit() and "pagination" in parent_cls:
-            last = max(last, int(txt))
-    for el in soup.select("[data-page]"):
-        v = str(el.get("data-page", "")).strip()
-        if v.isdigit():
-            last = max(last, int(v))
+def get_last_page_from_html(raw_html: str) -> int:
+    nums = [int(m) for m in PAGE_NUM_RE.findall(raw_html)]
+    last = max(nums, default=0)
     return last if last > 1 else FALLBACK_LAST_PAGE
 
 
@@ -78,7 +70,8 @@ def text_of(item, selector: str) -> str:
     return el.get_text(strip=True) if el else ""
 
 
-def parse_scenes(soup) -> list[dict]:
+def parse_scenes(raw_html: str) -> list[dict]:
+    soup = BeautifulSoup(raw_html, "html.parser", parse_only=SCENE_STRAINER)
     results = []
     for item in soup.select(".scene-grid-item"):
         link = item.select_one("a.contain-img") or item.select_one('a[href*="/scene/"]')
@@ -91,7 +84,7 @@ def parse_scenes(soup) -> list[dict]:
         date_el = item.select_one("p.entry-date")
         date = "".join(date_el.find_all(string=True, recursive=False)).strip() if date_el else ""
 
-        image_urls = []
+        image_url = ""
         img = item.select_one("img.main-scene-img") or item.select_one("img")
         if img:
             raw = (
@@ -102,15 +95,15 @@ def parse_scenes(soup) -> list[dict]:
                 or ""
             ).strip()
             if raw:
-                image_urls.append(normalize_url(raw.split(",")[0].split()[0]))
-        for source in item.select("picture source"):
-            srcset = source.get("srcset") or source.get("data-srcset") or ""
-            for part in srcset.split(","):
-                tokens = part.split()
-                if tokens:
-                    u = normalize_url(tokens[0])
-                    if u not in image_urls:
-                        image_urls.append(u)
+                image_url = normalize_url(raw.split(",")[0].split()[0])
+        if not image_url:
+            for source in item.select("picture source"):
+                srcset = source.get("srcset") or source.get("data-srcset") or ""
+                if srcset:
+                    tokens = srcset.split(",")[0].split()
+                    if tokens:
+                        image_url = normalize_url(tokens[0])
+                        break
 
         results.append({
             "scene_id": link.get("data-scene-id", ""),
@@ -123,7 +116,7 @@ def parse_scenes(soup) -> list[dict]:
             ],
             "runtime": text_of(item, "p.scene-runtime"),
             "date": date,
-            "image_url": image_urls[0] if image_urls else "",
+            "image_url": image_url,
             "scene_url": scene_url,
         })
     return results
@@ -199,109 +192,141 @@ def save_pages(pages: dict[int, list[list[tuple[str, str]]]]) -> None:
     os.replace(tmp, DB)
 
 
-class Site:
-    def __init__(self):
-        self.session = requests.Session(impersonate="chrome")
-        self.delay = DELAY
-        self.deadline = time.monotonic() + TIME_LIMIT
-
-    def fetch(self, page: int):
-        url = page_url(page)
-        error = "unknown error"
-        for attempt, wait in enumerate((*COOLDOWNS, None)):
-            if time.monotonic() > self.deadline:
-                raise RuntimeError("time limit reached")
-            if attempt > 0:
-                time.sleep(self.delay + random.uniform(0, 1))
-            try:
-                resp = self.session.get(url, timeout=30)
-                error = f"HTTP {resp.status_code}"
-                if resp.status_code == 200:
-                    soup = BeautifulSoup(resp.text, "html.parser")
-                    if parse_scenes(soup):
-                        return soup
-                    error = "no video cards"
-                retry_after = resp.headers.get("Retry-After", "")
-                if wait and retry_after.isdigit():
-                    wait = max(wait, int(retry_after))
-            except Exception as exc:
-                error = str(exc)
-            if wait is None:
-                break
-            self.delay = min(self.delay * 1.5, 10)
-            print(f"Page {page}: {error}. Waiting {wait}s.", flush=True)
-            time.sleep(wait)
-        raise RuntimeError(f"page {page}: {error}")
+def get_session() -> requests.Session:
+    sess = getattr(_THREAD_LOCAL, "session", None)
+    if sess is None:
+        sess = requests.Session(impersonate="chrome")
+        _THREAD_LOCAL.session = sess
+    return sess
 
 
-def run(full: bool = False, start: str = "", end: str = "") -> int:
+def fetch_page(page: int, deadline: float, delay: float = 0.0) -> tuple[int, list[dict], str]:
+    url = page_url(page)
+    sess = get_session()
+    error = "unknown error"
+    for attempt, wait in enumerate((*COOLDOWNS, None)):
+        if time.monotonic() > deadline:
+            raise RuntimeError("time limit reached")
+        if attempt == 0 and delay > 0:
+            time.sleep(random.uniform(0, delay))
+        try:
+            resp = sess.get(url, timeout=20)
+            error = f"HTTP {resp.status_code}"
+            if resp.status_code == 200:
+                items = parse_scenes(resp.text)
+                if items:
+                    return page, items, resp.text
+                error = "no video cards"
+            retry_after = resp.headers.get("Retry-After", "")
+            if wait and retry_after.isdigit():
+                wait = max(wait, int(retry_after))
+        except Exception as exc:
+            error = str(exc)
+        if wait is None:
+            break
+        print(f"Page {page}: {error}. Retrying in {wait}s.", flush=True)
+        time.sleep(wait)
+    raise RuntimeError(f"page {page}: {error}")
+
+
+def run(
+    full: bool = False,
+    start: str = "",
+    end: str = "",
+    workers: int = DEFAULT_WORKERS,
+    skip_existing: bool = False,
+) -> int:
+    t0 = time.monotonic()
+    deadline = t0 + TIME_LIMIT
     pages = load_pages()
-    site = Site()
-    fetched_count = 0
-    stopped = ""
+    fetched_pages = 0
+    fetched_videos = 0
+    errors: list[str] = []
 
-    def read_page(p: int, soup=None) -> int:
-        nonlocal fetched_count
-        items = parse_scenes(soup or site.fetch(p))
-        if not items:
-            return 0
-        pages[p] = [entry(v) for v in items]
-        fetched_count += len(items)
-        print(f"Read page {p} ({len(items)} videos)", flush=True)
-        return len(items)
+    target_pages: list[int] = []
+    first_html = ""
 
-    try:
-        # Fast path: explicit numeric start/end (e.g. --start-page 2 --end-page 2)
-        if start.isdigit() and (not end or end.isdigit()):
-            a = int(start)
-            b = int(end) if end.isdigit() else a
-            if a < 1 or b < a:
+    if start.isdigit() and (not end or end.isdigit()):
+        a = int(start)
+        b = int(end) if end.isdigit() else a
+        if a < 1 or b < a:
+            print(f"ERROR: bad range {a}-{b}", file=sys.stderr)
+            return 1
+        target_pages = list(range(a, b + 1))
+    else:
+        _, first_items, first_html = fetch_page(1, deadline)
+        total_pages = get_last_page_from_html(first_html)
+        print(f"Detected {total_pages} pages on Naughty America.", flush=True)
+
+        def parse_bound(val: str, default: int) -> int:
+            if not val:
+                return default
+            return total_pages if val.lower() == "last" else int(val)
+
+        if start or end:
+            a = parse_bound(start, 1)
+            b = min(parse_bound(end, total_pages), total_pages)
+            if not 1 <= a <= b:
                 print(f"ERROR: bad range {a}-{b}", file=sys.stderr)
                 return 1
-            for p in range(a, b + 1):
-                if p > a:
-                    time.sleep(site.delay + random.uniform(0, 0.8))
-                read_page(p)
-        else:
-            first = site.fetch(1)
-            total_pages = get_last_page(first)
-            print(f"Detected {total_pages} pages on Naughty America.", flush=True)
-
-            def parse_bound(val: str, default: int) -> int:
-                if not val:
-                    return default
-                return total_pages if val.lower() == "last" else int(val)
-
-            if start or end:
-                a = parse_bound(start, 1)
-                b = min(parse_bound(end, total_pages), total_pages)
-                if not 1 <= a <= b:
-                    print(f"ERROR: bad range {a}-{b}", file=sys.stderr)
-                    return 1
-                for p in range(a, b + 1):
-                    if p > a:
-                        time.sleep(site.delay + random.uniform(0, 0.8))
-                    read_page(p, first if p == 1 else None)
-            elif full:
-                for p in range(1, total_pages + 1):
-                    if p > 1:
-                        time.sleep(site.delay + random.uniform(0, 0.8))
-                    read_page(p, first if p == 1 else None)
+            if a == 1:
+                pages[1] = [entry(v) for v in first_items]
+                fetched_pages += 1
+                fetched_videos += len(first_items)
+                print(f"Read page 1 ({len(first_items)} videos)", flush=True)
+                target_pages = list(range(2, b + 1))
             else:
-                # Default scheduled run: refresh page 1
-                read_page(1, first)
-    except RuntimeError as err:
-        stopped = str(err)
+                target_pages = list(range(a, b + 1))
+        elif full:
+            pages[1] = [entry(v) for v in first_items]
+            fetched_pages += 1
+            fetched_videos += len(first_items)
+            print(f"Read page 1 ({len(first_items)} videos)", flush=True)
+            target_pages = list(range(2, total_pages + 1))
+        else:
+            pages[1] = [entry(v) for v in first_items]
+            fetched_pages += 1
+            fetched_videos += len(first_items)
+            print(f"Read page 1 ({len(first_items)} videos)", flush=True)
+            target_pages = []
 
-    if fetched_count == 0:
-        print(f"ERROR: {stopped or 'nothing was read'}", file=sys.stderr)
+    if skip_existing and target_pages:
+        target_pages = [p for p in target_pages if not pages.get(p)]
+
+    if target_pages:
+        max_workers = max(1, min(workers, len(target_pages)))
+        # Small jitter only when fetching many pages concurrently
+        jitter = 0.25 if len(target_pages) > 4 else 0.0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = {pool.submit(fetch_page, p, deadline, jitter): p for p in target_pages}
+            for fut in concurrent.futures.as_completed(futs):
+                p = futs[fut]
+                try:
+                    page_no, items, _ = fut.result()
+                    pages[page_no] = [entry(v) for v in items]
+                    fetched_pages += 1
+                    fetched_videos += len(items)
+                    print(f"Read page {page_no} ({len(items)} videos)", flush=True)
+                    if fetched_pages % CHECKPOINT_EVERY == 0:
+                        save_pages(pages)
+                except Exception as exc:
+                    errors.append(str(exc))
+                    print(f"WARN: {exc}", flush=True)
+
+    if fetched_videos == 0:
+        print(f"ERROR: {'; '.join(errors) or 'nothing was read'}", file=sys.stderr)
         return 1
 
     save_pages(pages)
+    elapsed = time.monotonic() - t0
     total_saved = sum(len(v) for v in pages.values())
-    print(f"Saved {len(pages)} page(s), {total_saved} total videos to {DB.name}", flush=True)
-    if stopped:
-        print(f"::warning::Stopped early ({stopped}). Progress saved.")
+    print(
+        f"Done in {elapsed:.1f}s: read {fetched_pages} page(s) ({fetched_videos} videos); "
+        f"saved {len(pages)} page(s), {total_saved} total videos to {DB.name}",
+        flush=True,
+    )
+    if errors:
+        print(f"::warning::{len(errors)} page(s) failed ({errors[0]}). Progress saved.")
     return 0
 
 
@@ -311,6 +336,8 @@ if __name__ == "__main__":
     ap.add_argument("--full", action="store_true", help="read every page")
     ap.add_argument("--start-page", default="", help='page number or "last"')
     ap.add_argument("--end-page", default="", help='page number or "last"')
+    ap.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="parallel threads (default 8)")
+    ap.add_argument("--skip-existing", action="store_true", help="skip pages already in naughtyamerica.json")
     a = ap.parse_args()
-    print("--- naughtyamerica ---", flush=True)
-    raise SystemExit(run(a.full, a.start_page.strip(), a.end_page.strip()))
+    print(f"--- naughtyamerica (workers={a.workers}) ---", flush=True)
+    raise SystemExit(run(a.full, a.start_page.strip(), a.end_page.strip(), a.workers, a.skip_existing))
