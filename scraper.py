@@ -236,17 +236,17 @@ def run(
     start: str = "",
     end: str = "",
     workers: int = DEFAULT_WORKERS,
-    skip_existing: bool = False,
+    force: bool = False,
 ) -> int:
     t0 = time.monotonic()
     deadline = t0 + TIME_LIMIT
     pages = load_pages()
     fetched_pages = 0
     fetched_videos = 0
+    skipped_pages = 0
     errors: list[str] = []
 
     target_pages: list[int] = []
-    first_html = ""
 
     if start.isdigit() and (not end or end.isdigit()):
         a = int(start)
@@ -256,9 +256,14 @@ def run(
             return 1
         target_pages = list(range(a, b + 1))
     else:
-        _, first_items, first_html = fetch_page(1, deadline)
-        total_pages = get_last_page_from_html(first_html)
-        print(f"Detected {total_pages} pages on Naughty America.", flush=True)
+        need_page1_for_total = bool(full or (start and start.lower() == "last") or (end and end.lower() == "last"))
+        first_items: list[dict] = []
+        total_pages = FALLBACK_LAST_PAGE
+
+        if need_page1_for_total or not pages.get(1) or force:
+            _, first_items, first_html = fetch_page(1, deadline)
+            total_pages = get_last_page_from_html(first_html)
+            print(f"Detected {total_pages} pages on Naughty America.", flush=True)
 
         def parse_bound(val: str, default: int) -> int:
             if not val:
@@ -271,7 +276,7 @@ def run(
             if not 1 <= a <= b:
                 print(f"ERROR: bad range {a}-{b}", file=sys.stderr)
                 return 1
-            if a == 1:
+            if a == 1 and first_items and (force or not pages.get(1)):
                 pages[1] = [entry(v) for v in first_items]
                 fetched_pages += 1
                 fetched_videos += len(first_items)
@@ -280,20 +285,34 @@ def run(
             else:
                 target_pages = list(range(a, b + 1))
         elif full:
-            pages[1] = [entry(v) for v in first_items]
-            fetched_pages += 1
-            fetched_videos += len(first_items)
-            print(f"Read page 1 ({len(first_items)} videos)", flush=True)
+            if first_items and (force or not pages.get(1)):
+                pages[1] = [entry(v) for v in first_items]
+                fetched_pages += 1
+                fetched_videos += len(first_items)
+                print(f"Read page 1 ({len(first_items)} videos)", flush=True)
+            elif pages.get(1):
+                skipped_pages += 1
             target_pages = list(range(2, total_pages + 1))
         else:
-            pages[1] = [entry(v) for v in first_items]
-            fetched_pages += 1
-            fetched_videos += len(first_items)
-            print(f"Read page 1 ({len(first_items)} videos)", flush=True)
+            if force or not pages.get(1):
+                pages[1] = [entry(v) for v in first_items]
+                fetched_pages += 1
+                fetched_videos += len(first_items)
+                print(f"Read page 1 ({len(first_items)} videos)", flush=True)
+            else:
+                skipped_pages += 1
             target_pages = []
 
-    if skip_existing and target_pages:
+    if not force and target_pages:
+        before = len(target_pages)
         target_pages = [p for p in target_pages if not pages.get(p)]
+        skipped_pages += before - len(target_pages)
+        if skipped_pages:
+            print(f"Skipped {skipped_pages} page(s) already in {DB.name}.", flush=True)
+
+    if not target_pages and fetched_videos == 0 and skipped_pages > 0:
+        print(f"All requested page(s) already in {DB.name} — nothing to scrape.", flush=True)
+        return 0
 
     if target_pages:
         max_workers = max(1, min(workers, len(target_pages)))
@@ -323,8 +342,8 @@ def run(
     elapsed = time.monotonic() - t0
     total_saved = sum(len(v) for v in pages.values())
     print(
-        f"Done in {elapsed:.1f}s: read {fetched_pages} page(s) ({fetched_videos} videos); "
-        f"saved {len(pages)} page(s), {total_saved} total videos to {DB.name}",
+        f"Done in {elapsed:.1f}s: read {fetched_pages} new page(s) ({fetched_videos} videos), "
+        f"skipped {skipped_pages} existing; saved {len(pages)} page(s), {total_saved} total videos to {DB.name}",
         flush=True,
     )
     if errors:
@@ -335,11 +354,11 @@ def run(
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--site", default="naughtyamerica", help="Naughty America only")
-    ap.add_argument("--full", action="store_true", help="read every page")
+    ap.add_argument("--full", action="store_true", help="read every missing page")
     ap.add_argument("--start-page", default="", help='page number or "last"')
     ap.add_argument("--end-page", default="", help='page number or "last"')
     ap.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="parallel threads (default 8)")
-    ap.add_argument("--skip-existing", action="store_true", help="skip pages already in naughtyamerica.json")
+    ap.add_argument("--force", action="store_true", help="re-scrape pages even if already in naughtyamerica.json")
     a = ap.parse_args()
-    print(f"--- naughtyamerica (workers={a.workers}) ---", flush=True)
-    raise SystemExit(run(a.full, a.start_page.strip(), a.end_page.strip(), a.workers, a.skip_existing))
+    print(f"--- naughtyamerica (workers={a.workers}, skip_existing={not a.force}) ---", flush=True)
+    raise SystemExit(run(a.full, a.start_page.strip(), a.end_page.strip(), a.workers, a.force))
