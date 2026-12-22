@@ -108,8 +108,8 @@ def page_url(page: int) -> str:
     return f"{BASE_URL}?page={page}#feedTop"
 
 
-NO_PAGE = "video no of this page"
-NO_TOTAL = "total video no of total videos"
+NO_LABEL = "video no of this page {} /total video no of total videos"
+NO_PREFIX = "video no of this page "
 
 
 def entry(video: dict) -> dict:
@@ -117,8 +117,8 @@ def entry(video: dict) -> dict:
                video["date"], video["runtime"]]
     return {
         "video url": video["scene_url"],
-        "video title, model name, date runtime": " | ".join(d for d in details if d),
-        "main video thumbnail url": video["image_url"],
+        "video title, model name, date runtitme": " | ".join(d for d in details if d),
+        "main video thumnail url": video["image_url"],
     }
 
 
@@ -128,27 +128,14 @@ def load() -> dict:
         return {}
     records = {}
     for item in json.loads(DB.read_text(encoding="utf-8")):
-        if not isinstance(item, dict) or NO_TOTAL not in item:
-            continue   # page links, or a file from an older format
-        no, total = map(int, item.pop(NO_TOTAL).split("/"))
-        item.pop(NO_PAGE)
+        if not isinstance(item, dict):
+            continue   # page link
+        label = next((k for k in item if k.startswith(NO_PREFIX)), None)
+        if label is None:
+            continue   # a file from an older format
+        no, total = map(int, item.pop(label).split("/"))
         records[item["video url"]] = (total - no, item)
     return records
-
-
-def write_text(pages: dict) -> None:
-    """Write videos.txt: page link, its videos, then the page link again."""
-    blocks = []
-    for page in sorted(pages):
-        videos = "\n\n".join(
-            f"video no of this page {v[NO_PAGE]} /total video no of total videos  : {v[NO_TOTAL]}\n"
-            f"video url: {v['video url']}\n"
-            f"video title, model name, date runtitme: "
-            f"{v['video title, model name, date runtime'].replace(' | ', ', ')}\n"
-            f"main video thumnail url: {v['main video thumbnail url']}"
-            for v in pages[page])
-        blocks.append(f"{page_url(page)}\n{videos}\n{page_url(page)}")
-    DB.with_suffix(".txt").write_text("\n\n\n".join(blocks) + "\n", encoding="utf-8")
 
 
 def save(new: dict, old: dict, total: int, per_page: int) -> None:
@@ -159,14 +146,13 @@ def save(new: dict, old: dict, total: int, per_page: int) -> None:
         no = total - from_oldest
         page, on_page = divmod(no - 1, per_page)
         pages.setdefault(page + 1, []).append(
-            {NO_PAGE: on_page + 1, NO_TOTAL: f"{no}/{total}", **v})
+            {NO_LABEL.format(on_page + 1): f"{no}/{total}", **v})
     data: list = []
     for page in sorted(pages):
         data += [page_url(page), *pages[page], page_url(page)]
     tmp = DB.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, DB)
-    write_text(pages)
     print(f"{len(merged) - len(old)} new, {len(merged)}/{total} saved")
 
 
