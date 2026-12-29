@@ -248,6 +248,16 @@ def push_to_github(local_path: Path, repo_path: str, message: str) -> None:
         print(f"[github] Pushed {repo_path} -> {commit_sha}", flush=True)
 
 
+def page_urls_of(entries: list[list[tuple[str, str]]]) -> list[str]:
+    out = []
+    for fields in entries:
+        for k, v in fields:
+            if k == "video url":
+                out.append(v)
+                break
+    return out
+
+
 def run_site(
     site_key: str,
     full: bool = False,
@@ -270,10 +280,46 @@ def run_site(
     _, page1_scenes, api_last_page = tpdb_get_page(slug, 1, API_PER_PAGE, delay=0.5)
     print(f"{label}: {api_last_page} API chunk(s) ({API_PER_PAGE}/req -> sliced to {PER_PAGE}/page)", flush=True)
 
+    # Fast default mode: fetch ONLY API page 1 (latest 25), prepend any new scenes, and re-paginate cleanly
+    if not full and not start and not end:
+        latest_entries = [scene_to_entry(s, base_url) for s in page1_scenes]
+        if not pages:
+            pages = {
+                idx: latest_entries[i : i + PER_PAGE]
+                for idx, i in enumerate(range(0, len(latest_entries), PER_PAGE), 1)
+            }
+            fetched_pages = len(pages)
+            fetched_videos = len(latest_entries)
+        else:
+            existing_videos = [v for p in sorted(pages) for v in pages[p]]
+            existing_urls = set(page_urls_of(existing_videos))
+            new_videos = [
+                v for v in latest_entries
+                if not (page_urls_of([v]) and page_urls_of([v])[0] in existing_urls)
+            ]
+            if not new_videos and not force:
+                print(
+                    f"[{site_key}] No new videos on page 1 — {db_path.name} is up to date "
+                    f"({len(existing_videos)} videos across {len(pages)} pages).",
+                    flush=True,
+                )
+                return 0
+            combined = new_videos + existing_videos
+            pages = {
+                idx: combined[i : i + PER_PAGE]
+                for idx, i in enumerate(range(0, len(combined), PER_PAGE), 1)
+            }
+            fetched_pages = 1
+            fetched_videos = len(new_videos) if new_videos else len(latest_entries)
+            print(
+                f"[{site_key}] Found {len(new_videos)} new video(s); prepended to {db_path.name} "
+                f"({len(combined)} total videos across {len(pages)} pages).",
+                flush=True,
+            )
     # Full-catalog fetch via 25/req chunks, then slice into exact 12/page blocks
-    if full or (not start and not end):
+    elif full:
         chunks: dict[int, list[dict]] = {1: page1_scenes}
-        target_chunks = list(range(2, api_last_page + 1)) if full else []
+        target_chunks = list(range(2, api_last_page + 1))
         if target_chunks:
             with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(workers, len(target_chunks)))) as pool:
                 futs = {pool.submit(tpdb_get_page, slug, p, API_PER_PAGE, 1.15): p for p in target_chunks}
