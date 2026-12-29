@@ -42,6 +42,7 @@ FIELD_NAMES = (
 )
 
 PAGE_NUM_RE = re.compile(r"[?&]page=(\d+)")
+TOTAL_VIDEOS_RE = re.compile(r"([\d,]+)\s+Videos\b", re.I)
 _THREAD_LOCAL = threading.local()
 
 
@@ -62,6 +63,57 @@ def get_last_page_from_html(raw_html: str) -> int:
     nums = [int(m) for m in PAGE_NUM_RE.findall(raw_html)]
     last = max(nums, default=0)
     return last if last > 1 else FALLBACK_LAST_PAGE
+
+
+def get_total_videos_from_html(raw_html: str) -> int:
+    m = TOTAL_VIDEOS_RE.search(raw_html)
+    return int(m.group(1).replace(",", "")) if m else 0
+
+
+def reset_session() -> None:
+    sess = getattr(_THREAD_LOCAL, "session", None)
+    if sess is not None:
+        try:
+            sess.close()
+        except Exception:
+            pass
+    _THREAD_LOCAL.session = None
+
+
+def page_urls_of(entries: list[list[tuple[str, str]]]) -> list[str]:
+    out = []
+    for fields in entries:
+        for k, v in fields:
+            if k == "video url":
+                out.append(v)
+                break
+    return out
+
+
+def find_bad_pages(
+    pages: dict[int, list[list[tuple[str, str]]]],
+    total_pages: int,
+    total_videos: int,
+) -> set[int]:
+    """Return page numbers that are incomplete or contain duplicate URLs across pages."""
+    bad: set[int] = set()
+    expected_last = (
+        total_videos - (total_pages - 1) * DEFAULT_PER_PAGE
+        if total_videos > 0 and total_pages > 0
+        else 0
+    )
+    url_to_pages: dict[str, list[int]] = {}
+    for p, vids in pages.items():
+        if p < total_pages and len(vids) != DEFAULT_PER_PAGE:
+            bad.add(p)
+        elif p == total_pages and expected_last > 0 and len(vids) != expected_last:
+            bad.add(p)
+        for u in page_urls_of(vids):
+            url_to_pages.setdefault(u, []).append(p)
+    for plist in url_to_pages.values():
+        if len(plist) > 1:
+            bad.update(plist)
+    return bad
 
 
 def text_of(item, selector: str) -> str:
@@ -202,28 +254,44 @@ def get_session() -> requests.Session:
     return sess
 
 
-def fetch_page(page: int, deadline: float, delay: float = 0.0) -> tuple[int, list[dict], str]:
+def fetch_page(
+    page: int,
+    deadline: float,
+    delay: float = 0.0,
+    total_pages: int = 0,
+) -> tuple[int, list[dict], str]:
     url = page_url(page)
-    sess = get_session()
     error = "unknown error"
     for attempt, wait in enumerate((*COOLDOWNS, None)):
         if time.monotonic() > deadline:
             raise RuntimeError("time limit reached")
         if attempt == 0 and delay > 0:
             time.sleep(random.uniform(0, delay))
+        sess = get_session()
         try:
             resp = sess.get(url, timeout=20)
             error = f"HTTP {resp.status_code}"
             if resp.status_code == 200:
-                items = parse_scenes(resp.text)
-                if items:
-                    return page, items, resp.text
-                error = "no video cards"
+                final_path = urlparse(str(resp.url)).path.rstrip("/")
+                if final_path != "/new-porn-videos":
+                    error = f"redirected to {resp.url}"
+                    reset_session()
+                else:
+                    items = parse_scenes(resp.text)
+                    if not items:
+                        error = "no video cards"
+                        reset_session()
+                    elif (page == 1 or (total_pages > 1 and page < total_pages)) and len(items) < DEFAULT_PER_PAGE:
+                        error = f"incomplete page ({len(items)}/{DEFAULT_PER_PAGE} videos)"
+                        reset_session()
+                    else:
+                        return page, items, resp.text
             retry_after = resp.headers.get("Retry-After", "")
             if wait and retry_after.isdigit():
                 wait = max(wait, int(retry_after))
         except Exception as exc:
             error = str(exc)
+            reset_session()
         if wait is None:
             break
         print(f"Page {page}: {error}. Retrying in {wait}s.", flush=True)
@@ -247,6 +315,9 @@ def run(
     errors: list[str] = []
 
     target_pages: list[int] = []
+    total_pages = 0
+    total_videos = 0
+    bad_pages: set[int] = set()
 
     if start.isdigit() and (not end or end.isdigit()):
         a = int(start)
@@ -255,20 +326,35 @@ def run(
             print(f"ERROR: bad range {a}-{b}", file=sys.stderr)
             return 1
         target_pages = list(range(a, b + 1))
+        if pages:
+            bad_pages = find_bad_pages(pages, max(pages), 0)
     else:
-        need_page1_for_total = bool(full or (start and start.lower() == "last") or (end and end.lower() == "last"))
-        first_items: list[dict] = []
-        total_pages = FALLBACK_LAST_PAGE
+        _, first_items, first_html = fetch_page(1, deadline)
+        total_pages = get_last_page_from_html(first_html)
+        total_videos = get_total_videos_from_html(first_html)
+        print(
+            f"Detected {total_pages} pages ({total_videos:,} videos) on Naughty America.",
+            flush=True,
+        )
 
-        if need_page1_for_total or not pages.get(1) or force:
-            _, first_items, first_html = fetch_page(1, deadline)
-            total_pages = get_last_page_from_html(first_html)
-            print(f"Detected {total_pages} pages on Naughty America.", flush=True)
+        # Prune any stale pages beyond the current last page
+        for stale in [p for p in list(pages) if p > total_pages]:
+            del pages[stale]
+
+        bad_pages = find_bad_pages(pages, total_pages, total_videos)
+        if bad_pages:
+            print(
+                f"Detected {len(bad_pages)} incomplete/duplicate page(s) in {DB.name} to repair.",
+                flush=True,
+            )
 
         def parse_bound(val: str, default: int) -> int:
             if not val:
                 return default
             return total_pages if val.lower() == "last" else int(val)
+
+        new_page1 = [entry(v) for v in first_items]
+        page1_changed = page_urls_of(pages.get(1, [])) != page_urls_of(new_page1)
 
         if start or end:
             a = parse_bound(start, 1)
@@ -276,8 +362,8 @@ def run(
             if not 1 <= a <= b:
                 print(f"ERROR: bad range {a}-{b}", file=sys.stderr)
                 return 1
-            if a == 1 and first_items and (force or not pages.get(1)):
-                pages[1] = [entry(v) for v in first_items]
+            if a == 1 and (force or not pages.get(1) or 1 in bad_pages or page1_changed):
+                pages[1] = new_page1
                 fetched_pages += 1
                 fetched_videos += len(first_items)
                 print(f"Read page 1 ({len(first_items)} videos)", flush=True)
@@ -285,33 +371,55 @@ def run(
             else:
                 target_pages = list(range(a, b + 1))
         elif full:
-            if first_items and (force or not pages.get(1)):
-                pages[1] = [entry(v) for v in first_items]
+            if force or not pages.get(1) or 1 in bad_pages or page1_changed:
+                pages[1] = new_page1
                 fetched_pages += 1
                 fetched_videos += len(first_items)
                 print(f"Read page 1 ({len(first_items)} videos)", flush=True)
-            elif pages.get(1):
+                if page1_changed:
+                    # New videos shifted pagination across all subsequent pages
+                    force = True
+            else:
                 skipped_pages += 1
             target_pages = list(range(2, total_pages + 1))
         else:
-            if force or not pages.get(1):
-                pages[1] = [entry(v) for v in first_items]
+            # Default daily mode: keep entire catalog synced & repair any bad/missing pages
+            if force or page1_changed or 1 in bad_pages or not pages.get(1):
+                pages[1] = new_page1
                 fetched_pages += 1
                 fetched_videos += len(first_items)
                 print(f"Read page 1 ({len(first_items)} videos)", flush=True)
+                if page1_changed or force:
+                    # New videos shift pagination across all subsequent pages
+                    force = True
+                    target_pages = list(range(2, total_pages + 1))
+                else:
+                    target_pages = [
+                        p for p in range(2, total_pages + 1)
+                        if not pages.get(p) or p in bad_pages
+                    ]
+                    skipped_pages += (total_pages - 1) - len(target_pages)
             else:
-                skipped_pages += 1
-            target_pages = []
+                missing_or_bad = [
+                    p for p in range(2, total_pages + 1)
+                    if not pages.get(p) or p in bad_pages
+                ]
+                if missing_or_bad:
+                    target_pages = missing_or_bad
+                    skipped_pages += total_pages - len(missing_or_bad)
+                else:
+                    skipped_pages += total_pages
+                    target_pages = []
 
     if not force and target_pages:
         before = len(target_pages)
-        target_pages = [p for p in target_pages if not pages.get(p)]
+        target_pages = [p for p in target_pages if not pages.get(p) or p in bad_pages]
         skipped_pages += before - len(target_pages)
         if skipped_pages:
-            print(f"Skipped {skipped_pages} page(s) already in {DB.name}.", flush=True)
+            print(f"Skipped {skipped_pages} valid page(s) already in {DB.name}.", flush=True)
 
     if not target_pages and fetched_videos == 0 and skipped_pages > 0:
-        print(f"All requested page(s) already in {DB.name} — nothing to scrape.", flush=True)
+        print(f"All requested page(s) already up to date in {DB.name} — nothing to scrape.", flush=True)
         return 0
 
     if target_pages:
@@ -319,7 +427,10 @@ def run(
         # Small jitter only when fetching many pages concurrently
         jitter = 0.25 if len(target_pages) > 4 else 0.0
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futs = {pool.submit(fetch_page, p, deadline, jitter): p for p in target_pages}
+            futs = {
+                pool.submit(fetch_page, p, deadline, jitter, total_pages): p
+                for p in target_pages
+            }
             for fut in concurrent.futures.as_completed(futs):
                 p = futs[fut]
                 try:
@@ -341,9 +452,15 @@ def run(
     save_pages(pages)
     elapsed = time.monotonic() - t0
     total_saved = sum(len(v) for v in pages.values())
+    unique_saved = len({u for v in pages.values() for u in page_urls_of(v)})
+    missing_note = ""
+    if total_videos > 0:
+        missing = max(0, total_videos - unique_saved)
+        missing_note = f", expected {total_videos} (missing {missing})"
     print(
-        f"Done in {elapsed:.1f}s: read {fetched_pages} new page(s) ({fetched_videos} videos), "
-        f"skipped {skipped_pages} existing; saved {len(pages)} page(s), {total_saved} total videos to {DB.name}",
+        f"Done in {elapsed:.1f}s: read {fetched_pages} page(s) ({fetched_videos} videos), "
+        f"skipped {skipped_pages} existing; saved {len(pages)} page(s), "
+        f"{total_saved} total ({unique_saved} unique) videos{missing_note} to {DB.name}",
         flush=True,
     )
     if errors:
