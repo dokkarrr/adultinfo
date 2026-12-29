@@ -46,7 +46,7 @@ HERE = Path(__file__).parent
 TPDB_API = "https://api.theporndb.net"
 TPDB_KEY = os.environ.get("TPDB_API_KEY") or "PtiKfhDr8QiUS0DkaRkMp52vhtJWfwX6hZKCdsHe44d21535"
 GITHUB_REPO = "dokkarrr/adultinfo"
-GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN") or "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"
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
 
 PER_PAGE = 12
 API_PER_PAGE = 25
@@ -212,6 +212,8 @@ def save_pages(db_path: Path, base_url: str, pages: dict[int, list[list[tuple[st
 
 
 def push_to_github(local_path: Path, repo_path: str, message: str) -> None:
+    if not GITHUB_TOKEN:
+        raise RuntimeError("--push needs the GITHUB_TOKEN environment variable")
     api_url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{repo_path}"
     hdrs = {
         "Authorization": f"token {GITHUB_TOKEN}",
