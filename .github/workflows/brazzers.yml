@@ -1,0 +1,63 @@
+name: Scrape Brazzers
+
+on:
+  schedule:
+    - cron: "15 12 * * *"   # daily at 12:15 UTC (7:15 AM EST / 4:15 AM PST, right after Brazzers' 12:00 UTC release)
+  workflow_dispatch:
+    inputs:
+      start_page:
+        description: 'First page: a number or "last" (blank = 1)'
+        type: string
+      end_page:
+        description: 'Last page: a number or "last" (blank = same as start_page or last)'
+        type: string
+      full:
+        description: "Read every page (entire catalog)"
+        type: boolean
+        default: false
+      force:
+        description: "Re-scrape pages even if already in brazzers.json"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: scrape-brazzers
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.ref_name }}
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Scrape Brazzers
+        env:
+          START_PAGE: ${{ inputs.start_page }}
+          END_PAGE: ${{ inputs.end_page }}
+          FULL: ${{ inputs.full && '--full' || '' }}
+          FORCE: ${{ inputs.force && '--force' || '' }}
+        run: python brazzers.py --start-page "$START_PAGE" --end-page "$END_PAGE" $FULL $FORCE
+
+      - name: Commit brazzers.json
+        if: always()
+        run: |
+          [ -f brazzers.json ] || exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add brazzers.json
+          git diff --cached --quiet && exit 0
+          git commit -m "Update brazzers.json (page ${START_PAGE:-1})"
+          git pull --rebase
+          git push
