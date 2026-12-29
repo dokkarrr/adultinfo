@@ -20,6 +20,10 @@ on:
         description: "Read every page"
         type: boolean
         default: false
+      force:
+        description: "Re-scrape pages even if already in naughtyamerica.json"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -48,7 +52,8 @@ jobs:
           START_PAGE: ${{ inputs.start_page }}
           END_PAGE: ${{ inputs.end_page }}
           FULL: ${{ inputs.full && '--full' || '' }}
-        run: python scraper.py --site naughtyamerica --start-page "$START_PAGE" --end-page "$END_PAGE" $FULL
+          FORCE: ${{ inputs.force && '--force' || '' }}
+        run: python scraper.py --site naughtyamerica --start-page "$START_PAGE" --end-page "$END_PAGE" $FULL $FORCE
 
       - name: Commit naughtyamerica.json
         if: always()
