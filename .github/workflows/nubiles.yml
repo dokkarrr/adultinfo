@@ -2,7 +2,7 @@ name: Scrape Nubiles Network
 
 on:
   schedule:
-    - cron: "45 3 * * *"   # daily, 03:45 UTC
+    - cron: "15 */4 * * *"   # every 4 hours (fast Page-1-only check for new releases)
   workflow_dispatch:
     inputs:
       site:
