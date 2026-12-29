@@ -281,6 +281,13 @@ def run(
 
     if full:
         first_batch, total_videos = fetch_batch(0, API_BATCH, deadline)
+        if total_videos < 5000:
+            print(
+                f"ERROR: Brazzers API returned only {total_videos} videos (likely geo-restricted US IP). "
+                f"Refusing to overwrite {DB.name}.",
+                file=sys.stderr,
+            )
+            return 1
         total_pages = max(1, math.ceil(total_videos / PER_PAGE))
         print(f"Detected {total_videos:,} Brazzers videos ({total_pages} pages).", flush=True)
 
@@ -356,6 +363,13 @@ def run(
 
     # Default daily mode: fetch ONLY Page 1, prepend any new videos, and re-paginate cleanly
     p1_items, total_videos = fetch_batch(0, PER_PAGE, deadline)
+    if total_videos < 5000:
+        print(
+            f"ERROR: Brazzers API returned only {total_videos} videos (likely geo-restricted US IP). "
+            f"Refusing to modify {DB.name}.",
+            file=sys.stderr,
+        )
+        return 1
     new_page1 = [scene_to_entry(it) for it in p1_items]
     print(f"Detected {total_videos:,} Brazzers videos on site.", flush=True)
 
