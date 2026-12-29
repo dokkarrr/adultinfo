@@ -337,16 +337,17 @@ def run(
             flush=True,
         )
 
-        # Prune any stale pages beyond the current last page
-        for stale in [p for p in list(pages) if p > total_pages]:
-            del pages[stale]
+        # Only run full-catalog pruning & bad-page checks when doing a full/range scrape
+        if full or start or end:
+            for stale in [p for p in list(pages) if p > total_pages]:
+                del pages[stale]
 
-        bad_pages = find_bad_pages(pages, total_pages, total_videos)
-        if bad_pages:
-            print(
-                f"Detected {len(bad_pages)} incomplete/duplicate page(s) in {DB.name} to repair.",
-                flush=True,
-            )
+            bad_pages = find_bad_pages(pages, total_pages, total_videos)
+            if bad_pages:
+                print(
+                    f"Detected {len(bad_pages)} incomplete/duplicate page(s) in {DB.name} to repair.",
+                    flush=True,
+                )
 
         def parse_bound(val: str, default: int) -> int:
             if not val:
@@ -383,33 +384,45 @@ def run(
                 skipped_pages += 1
             target_pages = list(range(2, total_pages + 1))
         else:
-            # Default daily mode: keep entire catalog synced & repair any bad/missing pages
-            if force or page1_changed or 1 in bad_pages or not pages.get(1):
+            # Default daily mode: fetch ONLY page 1, prepend any new videos, and re-paginate cleanly
+            if not pages:
                 pages[1] = new_page1
-                fetched_pages += 1
-                fetched_videos += len(first_items)
-                print(f"Read page 1 ({len(first_items)} videos)", flush=True)
-                if page1_changed or force:
-                    # New videos shift pagination across all subsequent pages
-                    force = True
-                    target_pages = list(range(2, total_pages + 1))
-                else:
-                    target_pages = [
-                        p for p in range(2, total_pages + 1)
-                        if not pages.get(p) or p in bad_pages
-                    ]
-                    skipped_pages += (total_pages - 1) - len(target_pages)
+                fetched_pages = 1
+                fetched_videos = len(new_page1)
+                print(f"Read page 1 ({len(new_page1)} videos)", flush=True)
             else:
-                missing_or_bad = [
-                    p for p in range(2, total_pages + 1)
-                    if not pages.get(p) or p in bad_pages
+                existing_videos = [v for p in sorted(pages) for v in pages[p]]
+                existing_urls = {u for u in page_urls_of(existing_videos)}
+                new_videos = [
+                    v for v in new_page1
+                    if not (page_urls_of([v]) and page_urls_of([v])[0] in existing_urls)
                 ]
-                if missing_or_bad:
-                    target_pages = missing_or_bad
-                    skipped_pages += total_pages - len(missing_or_bad)
+                if not new_videos:
+                    if not force:
+                        print(
+                            f"No new videos on page 1 — {DB.name} is already up to date "
+                            f"({len(existing_videos)} videos across {len(pages)} pages).",
+                            flush=True,
+                        )
+                        return 0
+                    pages[1] = new_page1
+                    fetched_pages = 1
+                    fetched_videos = len(new_page1)
+                    print(f"Refreshed page 1 ({len(new_page1)} videos)", flush=True)
                 else:
-                    skipped_pages += total_pages
-                    target_pages = []
+                    combined = new_videos + existing_videos
+                    pages = {
+                        idx: combined[i : i + DEFAULT_PER_PAGE]
+                        for idx, i in enumerate(range(0, len(combined), DEFAULT_PER_PAGE), 1)
+                    }
+                    fetched_pages = 1
+                    fetched_videos = len(new_videos)
+                    print(
+                        f"Found {len(new_videos)} new video(s) on page 1; "
+                        f"prepended to {DB.name} ({len(combined)} total videos across {len(pages)} pages).",
+                        flush=True,
+                    )
+            target_pages = []
 
     if not force and target_pages:
         before = len(target_pages)
