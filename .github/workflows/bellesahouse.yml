@@ -1,10 +1,15 @@
-name: Scrape Bellesa House
+name: Scrape Bellesa
 
 on:
   schedule:
     - cron: "15 15 * * *"   # daily at 15:15 UTC (10:15 AM EST / 7:15 AM PST, right after Bellesa's 15:00 UTC release)
   workflow_dispatch:
     inputs:
+      site:
+        description: "Which Bellesa catalog"
+        type: choice
+        options: [all, bellesa, bellesahouse]
+        default: all
       start_page:
         description: 'First page: a number or "last" (blank = 1)'
         type: string
@@ -16,7 +21,7 @@ on:
         type: boolean
         default: false
       force:
-        description: "Re-scrape pages even if already in bellesahouse.json"
+        description: "Re-scrape pages even if already saved"
         type: boolean
         default: false
 
@@ -29,7 +34,7 @@ concurrency:
 jobs:
   scrape:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
         with:
@@ -42,22 +47,24 @@ jobs:
 
       - run: pip install -r requirements.txt
 
-      - name: Scrape Bellesa House
+      - name: Scrape Bellesa
         env:
+          SITE: ${{ inputs.site || 'all' }}
           START_PAGE: ${{ inputs.start_page }}
           END_PAGE: ${{ inputs.end_page }}
           FULL: ${{ inputs.full && '--full' || '' }}
           FORCE: ${{ inputs.force && '--force' || '' }}
-        run: python bellesahouse.py --start-page "$START_PAGE" --end-page "$END_PAGE" $FULL $FORCE
+        run: python bellesahouse.py --site "$SITE" --start-page "$START_PAGE" --end-page "$END_PAGE" $FULL $FORCE
 
-      - name: Commit bellesahouse.json
+      - name: Commit Bellesa JSON files
         if: always()
         run: |
-          [ -f bellesahouse.json ] || exit 0
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add bellesahouse.json
+          for f in bellesa.json bellesahouse.json; do
+            [ -f "$f" ] && git add "$f"
+          done
           git diff --cached --quiet && exit 0
-          git commit -m "Update bellesahouse.json (page ${START_PAGE:-1})"
+          git commit -m "Update Bellesa JSON files"
           git pull --rebase
           git push
